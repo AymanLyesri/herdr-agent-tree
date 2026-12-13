@@ -92,7 +92,7 @@ def resolve_slug(name, live_names):
         return None
     index = live_names
     exact = [slug for slug, names in index.items()
-             if isinstance(names, (set, list, tuple, dict)) and name in names]
+             if isinstance(names, set) and name in names]
     if exact:
         return sorted(exact, key=lambda s: (-len(s), s))[0]
     if "-" not in name:
@@ -307,7 +307,7 @@ def build_tree(registry, agents):
             status = row.get("agent_status") or row.get("status") or "unknown"
             if status not in STATUS_ICON:
                 status = "unknown"
-        roots.append(Node(id=f"angel:{ws}", kind="root", label=f"Angel {ws}",
+        roots.append(Node(id=f"angel:{ws}", kind="root", label=f"Angel {_strip_controls(ws)}",
                           pane_id=row.get("pane_id"), status=status, role="other", depth=0,
                           branch_id=f"angel:{ws}", jumpable=False,
                           live_children=sum(1 for leaf in desc if leaf.pane_id is not None),
@@ -911,9 +911,10 @@ def _dedupe_after_open(state, tab_id, opened_id):
 
     Reloads the on-disk registry first: a concurrent ensure may have
     registered its tree after this process loaded state. The keeper is the
-    first registered-fresh pane in snapshot order (the just-opened pane when
-    it is the only candidate) so every racing process picks the same keeper
-    instead of each keeping its own and closing the other's.
+    smallest pane_id among fresh panes (the just-opened pane when it is the
+    only candidate) so every racing process picks the same keeper regardless
+    of snapshot order, instead of each keeping its own and closing the other's.
+    Sorting fresh only: a stale pane is never elected keeper.
     """
     time.sleep(0.5)
     rescan = _snapshot()
@@ -923,7 +924,7 @@ def _dedupe_after_open(state, tab_id, opened_id):
     merged_registry.update(state["tree_panes"])
     state["tree_panes"] = merged_registry
     fresh, stale = _trees_in_tab(rescan, tab_id, merged_registry)
-    keeper = fresh[0] if fresh else (opened_id if opened_id in stale else None)
+    keeper = sorted(fresh)[0] if fresh else (opened_id if opened_id in stale else None)
     if keeper is None:
         return
     extras = [p for p in fresh + stale if p != keeper]
@@ -988,7 +989,8 @@ def _ensure(wait=False):
     fresh, stale = _trees_in_tab(snapshot, tab_id, state["tree_panes"])
     changed = False
     if fresh:
-        extras = fresh[1:] + stale
+        keeper = sorted(fresh)[0]  # same deterministic election as _dedupe_after_open
+        extras = [p for p in fresh if p != keeper] + stale
         if extras:
             _close_panes(state, extras)
             changed = True
@@ -999,7 +1001,7 @@ def _ensure(wait=False):
         opened = _open_tree(snapshot, ws, tab_id)
         if opened is not None:
             # Register before any rescan so the new pane classifies fresh and
-            # dedupe can prefer it by id (never lexicographic, never title).
+            # dedupe elects deterministically by smallest fresh pane_id.
             state["tree_panes"][opened] = {"tab_id": tab_id, "ts": time.time()}
             changed = True
             _persist(state, initial)  # visible to racing ensures before rescan

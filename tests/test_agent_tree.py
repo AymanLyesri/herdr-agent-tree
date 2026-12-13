@@ -633,7 +633,7 @@ class FixRoundTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(out.getvalue().strip(), "Agent Tree — waiting for herdr")
 
-    def test_30_dedupe_after_open_converges_on_first_fresh(self):
+    def test_30_dedupe_after_open_keeps_smallest_sorted_fresh(self):
         now = at.time.time()
         state = {"tree_panes": {"w1:pNew": {"tab_id": "w1:t1", "ts": now}}}
         rescan = {"panes": [
@@ -653,11 +653,12 @@ class FixRoundTests(unittest.TestCase):
                 mock.patch.object(at, "_close_tree", side_effect=fake_close):
             at._dedupe_after_open(state, "w1:t1", "w1:pNew")
         # Both racing ensures reload the same registry and keep the same
-        # first fresh pane; the extra (here the just-opened one) is closed.
-        self.assertEqual(closed, ["w1:pNew"])
-        self.assertNotIn("w1:pNew", state["tree_panes"])
-        self.assertIn("w1:pOld", state["tree_panes"])
-        self.assertEqual(state.get("_deleted_panes"), {"w1:pNew"})
+        # deterministic keeper (smallest fresh pane_id, here the just-opened
+        # one); the extra is closed. Cross-order proof: test_47.
+        self.assertEqual(closed, ["w1:pOld"])
+        self.assertIn("w1:pNew", state["tree_panes"])
+        self.assertNotIn("w1:pOld", state["tree_panes"])
+        self.assertEqual(state.get("_deleted_panes"), {"w1:pOld"})
 
     def test_31_sink_guards_skip_bad_pane_ids(self):
         with mock.patch.object(at, "_run") as run:
@@ -709,6 +710,238 @@ class FixRoundTests(unittest.TestCase):
             snapshot, "w1:t1", {"w1:p1": {"tab_id": "w1:t1", "ts": now}})
         self.assertEqual(fresh, ["w1:p1"])
         self.assertEqual(stale, [])
+
+    def test_47_dedupe_keeper_same_across_snapshot_order(self):
+        now = at.time.time()
+        outcomes = []
+        for order in (["w1:pOld", "w1:pNew"], ["w1:pNew", "w1:pOld"]):
+            state = {"tree_panes": {"w1:pNew": {"tab_id": "w1:t1", "ts": now}}}
+            rescan = {"panes": [{"pane_id": pid, "title": "Agent Tree",
+                                 "tab_id": "w1:t1"} for pid in order]}
+            closed = []
+            disk = {"tree_panes": {"w1:pOld": {"tab_id": "w1:t1", "ts": now}}}
+
+            def fake_close(pane_id):
+                closed.append(pane_id)
+                return True
+
+            with mock.patch.object(at.time, "sleep", return_value=None), \
+                    mock.patch.object(at, "_snapshot", return_value=rescan), \
+                    mock.patch.object(at, "_load_state", return_value=disk), \
+                    mock.patch.object(at, "_close_tree", side_effect=fake_close):
+                at._dedupe_after_open(state, "w1:t1", "w1:pNew")
+            outcomes.append((tuple(closed), frozenset(state["tree_panes"])))
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertEqual(outcomes[0][0], ("w1:pOld",))  # smallest fresh pane_id kept
+        self.assertEqual(outcomes[0][1], frozenset({"w1:pNew"}))
+
+    def test_48_resolve_slug_set_only_exact_contract(self):
+        # No-dash names have no fallback parse, isolating the exact-membership path.
+        self.assertIsNone(at.resolve_slug("plainname", {"s": ["plainname"]}))
+        self.assertIsNone(at.resolve_slug("plainname", {"s": ("plainname",)}))
+        self.assertIsNone(at.resolve_slug("plainname", {"s": {"plainname": "worker"}}))
+        self.assertEqual(at.resolve_slug("plainname", {"s": {"plainname"}}), "s")
+        # List-valued exact hit must not beat the fallback slug.
+        idx = {"decayui": ["worker-decayui-2"], "decayui-2": {"foreman-decayui-2"}}
+        self.assertEqual(at.resolve_slug("worker-decayui-2", idx), "decayui-2")
+
+    def test_49_ensure_guards_no_snapshot_no_tab(self):
+        state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+        with mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_snapshot", return_value=None), \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_not_called()
+        with mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_snapshot", return_value={"panes": []}), \
+                mock.patch.object(at, "_derive", return_value=(None, None)), \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_not_called()
+
+    def test_50_ensure_opt_out_and_unopenable_no_open(self):
+        snap = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}]}
+        opted = {"folded": [], "opt_out_tabs": ["w1:t1"], "tree_panes": {}}
+        with mock.patch.object(at, "_load_state", return_value=opted), \
+                mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_open_tree") as open_tree, \
+                mock.patch.object(at, "_close_tree") as close_tree:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_not_called()
+            close_tree.assert_not_called()
+        plain = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+        with mock.patch.object(at, "_load_state", return_value=plain), \
+                mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=False), \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_not_called()
+
+    def test_51_ensure_fresh_closes_extras_keeper_remains(self):
+        now = at.time.time()
+        state = {"folded": [], "opt_out_tabs": [], "tree_panes": {
+            "w1:pB": {"tab_id": "w1:t1", "ts": now},
+            "w1:pA": {"tab_id": "w1:t1", "ts": now},
+            "w1:pS": {"tab_id": "w1:t1", "ts": now - 100}}}
+        snap = {"panes": [
+            {"pane_id": "w1:pB", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pA", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pS", "title": "Agent Tree", "tab_id": "w1:t1"}]}
+        closed = []
+
+        def fake_close(pane_id):
+            closed.append(pane_id)
+            return True
+
+        with mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=True), \
+                mock.patch.object(at, "_close_tree", side_effect=fake_close), \
+                mock.patch.object(at, "_persist", return_value={}), \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_not_called()
+        self.assertEqual(set(closed), {"w1:pB", "w1:pS"})  # smallest fresh id kept
+        self.assertEqual(set(state["tree_panes"]), {"w1:pA"})
+
+    def test_52_ensure_opens_registers_before_dedupe(self):
+        state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+        snap = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}]}
+        at_dedupe = {}
+
+        def fake_dedupe(st, tab_id, opened_id):
+            at_dedupe.update(st["tree_panes"])
+
+        with mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=True), \
+                mock.patch.object(at, "_open_tree", return_value="w1:pOpen") as open_tree, \
+                mock.patch.object(at, "_dedupe_after_open", side_effect=fake_dedupe), \
+                mock.patch.object(at, "_persist", return_value={}) as persist:
+            self.assertEqual(at._ensure(), 0)
+            open_tree.assert_called_once()
+        self.assertIn("w1:pOpen", at_dedupe)  # registered before rescan/dedupe
+        self.assertIn("w1:pOpen", state["tree_panes"])
+        self.assertTrue(persist.called)
+
+    def test_53_toggle_guards_no_snapshot_no_tab_unopenable(self):
+        with mock.patch.object(at, "_snapshot", return_value=None), \
+                mock.patch.object(at, "_load_state") as load_state:
+            self.assertEqual(at._toggle(), 0)
+            load_state.assert_not_called()
+        with mock.patch.object(at, "_snapshot", return_value={"panes": []}), \
+                mock.patch.object(at, "_derive", return_value=(None, None)), \
+                mock.patch.object(at, "_load_state") as load_state:
+            self.assertEqual(at._toggle(), 0)
+            load_state.assert_not_called()
+        with mock.patch.object(at, "_snapshot",
+                               return_value={"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}]}), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=False), \
+                mock.patch.object(at, "_load_state") as load_state, \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._toggle(), 0)
+            load_state.assert_not_called()  # gate precedes any state/opt-out change
+            open_tree.assert_not_called()
+
+    def test_54_toggle_fresh_closes_and_opts_out(self):
+        now = at.time.time()
+        state = {"folded": [], "opt_out_tabs": [], "tree_panes": {
+            "w1:pFresh": {"tab_id": "w1:t1", "ts": now},
+            "w1:pStale": {"tab_id": "w1:t1", "ts": now - 100}}}
+        snap = {"panes": [
+            {"pane_id": "w1:pFresh", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pStale", "title": "Agent Tree", "tab_id": "w1:t1"}]}
+        closed = []
+
+        def fake_close(pane_id):
+            closed.append(pane_id)
+            return True
+
+        with mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=True), \
+                mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_close_tree", side_effect=fake_close), \
+                mock.patch.object(at, "_persist", return_value={}), \
+                mock.patch.object(at, "_open_tree") as open_tree:
+            self.assertEqual(at._toggle(), 0)
+            open_tree.assert_not_called()
+        self.assertEqual(set(closed), {"w1:pFresh", "w1:pStale"})
+        self.assertEqual(state["opt_out_tabs"], ["w1:t1"])
+        self.assertEqual(state["tree_panes"], {})
+
+    def test_55_toggle_no_fresh_clears_optout_closes_stale_opens(self):
+        now = at.time.time()
+        state = {"folded": [], "opt_out_tabs": ["w1:t1"], "tree_panes": {
+            "w1:pStale": {"tab_id": "w1:t1", "ts": now - 100}}}
+        snap = {"panes": [
+            {"pane_id": "w1:pStale", "title": "Agent Tree", "tab_id": "w1:t1"}]}
+        closed = []
+        at_dedupe = {}
+
+        def fake_close(pane_id):
+            closed.append(pane_id)
+            return True
+
+        def fake_dedupe(st, tab_id, opened_id):
+            at_dedupe.update(st["tree_panes"])
+
+        with mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                mock.patch.object(at, "_tab_openable", return_value=True), \
+                mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_close_tree", side_effect=fake_close), \
+                mock.patch.object(at, "_open_tree", return_value="w1:pOpen"), \
+                mock.patch.object(at, "_dedupe_after_open", side_effect=fake_dedupe), \
+                mock.patch.object(at, "_persist", return_value={}):
+            self.assertEqual(at._toggle(), 0)
+        self.assertEqual(closed, ["w1:pStale"])
+        self.assertEqual(state["opt_out_tabs"], [])
+        self.assertIn("w1:pOpen", at_dedupe)  # registered before dedupe
+        self.assertIn("w1:pOpen", state["tree_panes"])
+
+    def test_56_startup_prunes_closes_stale_then_ensures(self):
+        with mock.patch.object(at, "_snapshot", return_value=None), \
+                mock.patch.object(at, "_load_state") as load_state, \
+                mock.patch.object(at, "_ensure") as ensure:
+            self.assertEqual(at._startup(), 0)
+            load_state.assert_not_called()
+            ensure.assert_not_called()
+        now = at.time.time()
+        state = {"folded": [], "opt_out_tabs": [], "tree_panes": {
+            "w1:pLiveStale": {"tab_id": "w1:t1", "ts": now - 100},
+            "w1:pDead": {"tab_id": "w1:t1", "ts": now}}}
+        snap = {"panes": [
+            {"pane_id": "w1:pLiveStale", "title": "Agent Tree", "tab_id": "w1:t1"}]}
+        closed = []
+
+        def fake_close(pane_id):
+            closed.append(pane_id)
+            return True
+
+        with mock.patch.object(at, "_snapshot", return_value=snap), \
+                mock.patch.object(at, "_load_state", return_value=state), \
+                mock.patch.object(at, "_close_tree", side_effect=fake_close), \
+                mock.patch.object(at, "_persist", return_value={}), \
+                mock.patch.object(at, "_ensure", return_value=0) as ensure:
+            self.assertEqual(at._startup(), 0)
+            ensure.assert_called_once_with(wait=True)
+        self.assertEqual(closed, ["w1:pLiveStale"])
+        self.assertEqual(state["tree_panes"], {})  # dead pruned, stale closed+popped
+
+    def test_57_ui_non_tty_delegates_to_one_render(self):
+        fake_in = SimpleNamespace(isatty=lambda: False)
+        fake_out = SimpleNamespace(isatty=lambda: True)
+        with mock.patch.object(sys, "stdin", fake_in), \
+                mock.patch.object(sys, "stdout", fake_out), \
+                mock.patch.object(at, "_one_render", return_value=2) as one_render:
+            self.assertEqual(at._ui(), 2)
+            one_render.assert_called_once_with()
 
 
 class MultiAngelTests(unittest.TestCase):
@@ -942,6 +1175,10 @@ class MultiAngelTests(unittest.TestCase):
         self.assertEqual(ids, ["angel:w7", "slug:fam7", "leaf:w7:p2", "angel"])
         self.assertNotIn("slug:fam6", ids)
         self.assertNotIn("leaf:w6:p2", ids)
+
+    def test_58_root_label_strips_controls_from_ws(self):
+        roots = at.build_tree({}, [angel("w6\x1b\x07")])
+        self.assertEqual([r.label for r in roots], ["Angel w6"])
 
 
 if __name__ == "__main__":
