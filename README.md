@@ -155,12 +155,12 @@ Concurrency note: simultaneous `workspace.focused` + `tab.focused` ensures can
 each open a tree before the other's registration is visible. `--ensure` (and
 `--toggle`) parse the opened pane id from `plugin pane open` stdout, register
 and persist it immediately, then re-scan after reloading the on-disk
-registry and converge on one registered fresh tree (the just-opened one when
-it is the only candidate) — dedupe is by id, never lexicographic over
-fresh+stale and never by title. If the opened id cannot be parsed from
-stdout, a before/after snapshot id-diff registers the pane only when exactly
-one new pane id appears; if that is ambiguous, nothing is closed on the
-rescan and the next ensure dedupes the registered fresh panes.
+registry and converge deterministically on the smallest pane_id among fresh
+panes (the just-opened one when it is the only candidate); a stale pane is
+never elected keeper and titles are never compared. If the opened id cannot
+be parsed from stdout, a before/after snapshot id-diff registers the pane
+only when exactly one new pane id appears; if that is ambiguous, nothing is
+closed on the rescan and the next ensure dedupes the registered fresh panes.
 
 ## Tests
 
