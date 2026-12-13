@@ -1,0 +1,948 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import agent_tree as at
+
+
+def agent(name=None, pane="w1:p1", status="working", title=""):
+    row = {"pane_id": pane, "agent_status": status, "workspace_id": pane.split(":")[0],
+           "tab_id": pane.split(":")[0] + ":t1", "terminal_title": title,
+           "terminal_title_stripped": title}
+    if name is not None:
+        row["name"] = name
+    return row
+
+
+def angel(ws="w6", pane=None, status="working", title="OC | Angel"):
+    return {"pane_id": pane or f"{ws}:p1", "agent_status": status, "workspace_id": ws,
+            "tab_id": f"{ws}:t1", "terminal_title": title,
+            "terminal_title_stripped": title, "agent": "opencode"}
+
+
+def record(stage, agents):
+    return {"stage": stage, "agents": agents}
+
+
+def _roots_list(roots):
+    return roots or []
+
+
+def leaves(roots):
+    return [leaf for root in _roots_list(roots) for branch in root.children for leaf in branch.children]
+
+
+def by_label(roots, label):
+    return [leaf for leaf in leaves(roots) if leaf.label == label]
+
+
+def branch_ids(roots):
+    return [b.id for root in _roots_list(roots) for b in root.children]
+
+
+REG = {
+    "agenttree": record("working", {
+        "foreman-agenttree": {"role": "foreman"},
+        "scout-agenttree": {"role": "scout"},
+        "scout-agenttree-2": {"role": "scout"},
+    }),
+    "parity2": record("working", {
+        "foreman-parity2": {"role": "foreman"},
+        "worker-parity2": {"role": "worker"},
+        "scout-parity2": {"role": "scout"},
+        "planner-parity2": {"role": "planner"},
+        "reviewer-parity2": {"role": "reviewer"},
+    }),
+}
+
+
+class ModelTests(unittest.TestCase):
+    def test_1_basic_grouping_across_workspaces(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree", "w7:p4S", "working"),
+            agent("scout-agenttree-2", "w7:p4T", "working"),
+            agent("foreman-parity2", "w6:p94", "idle"),
+            agent("worker-parity2", "w6:p9D", "working"),
+        ])
+        self.assertEqual([r.label for r in roots], ["Angel"])
+        # branch labels are foreman names; exactly these two branches exist
+        labels_by_id = {b.id: b.label for r in roots for b in r.children}
+        self.assertEqual(labels_by_id, {"slug:agenttree": "foreman-agenttree",
+                                        "slug:parity2": "foreman-parity2"})
+        self.assertEqual(by_label(roots, "scout-agenttree-2")[0].branch_id, "slug:agenttree")
+        self.assertEqual(by_label(roots, "worker-parity2")[0].branch_id, "slug:parity2")
+
+    def test_2_root_synthesised_with_unnamed_variants(self):
+        for unnamed in (4, 0, 2):
+            rows = [angel(f"w{i}") for i in range(6, 6 + unnamed)]
+            rows.append(agent("foreman-agenttree", "w7:p4R", "done"))
+            rows.append(agent("foreman-parity2", "w6:p94", "idle"))
+            roots = at.build_tree(REG, rows)
+            if unnamed == 0:
+                # zero Angels: exactly one legacy fallback root
+                self.assertEqual([r.id for r in roots], ["angel"])
+                self.assertEqual(roots[0].kind, "root")
+                self.assertEqual(roots[0].label, "Angel")
+                self.assertIsNone(roots[0].pane_id)
+                self.assertFalse(roots[0].jumpable)
+            else:
+                # opencode-evidence unnamed :p1/:t1 rows become real roots;
+                # foreman in w7 keeps the family off the fallback, which is absent
+                self.assertEqual([r.id for r in roots],
+                                 [f"angel:w{i}" for i in range(6, 6 + unnamed)])
+                for r in roots:
+                    self.assertEqual(r.kind, "root")
+                    self.assertEqual(r.label, f"Angel {r.id.split(':', 1)[1]}")
+                    self.assertEqual(r.pane_id, f"{r.id.split(':', 1)[1]}:p1")
+                    self.assertFalse(r.jumpable)
+                for row in rows[:unnamed]:
+                    self.assertNotIn(row["pane_id"], [l.pane_id for l in leaves(roots)])
+        # unnamed rows without opencode evidence (agent() sets no "agent" key) stay Unassigned
+        rows = [agent(None, f"w{i}:p1", "idle", f"Title {i}") for i in range(6, 8)]
+        rows.append(agent("foreman-agenttree", "w7:p4R", "done"))
+        roots = at.build_tree(REG, rows)
+        self.assertEqual([r.id for r in roots], ["angel"])
+        self.assertEqual(roots[0].label, "Angel")
+        self.assertIsNone(roots[0].pane_id)
+        self.assertFalse(roots[0].jumpable)
+        for row in rows[:2]:
+            leaf = [l for l in leaves(roots) if l.pane_id == row["pane_id"]][0]
+            self.assertEqual(leaf.branch_id, "unassigned")
+            self.assertTrue(leaf.label.startswith(row["pane_id"]))
+
+    def test_3_sliced_workers_exact_and_fallback(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree-2", "w7:p4T", "working"),   # exact registered
+            agent("worker-agenttree-3", "w7:p9", "working"),   # fallback -> agenttree
+        ])
+        self.assertEqual(by_label(roots, "scout-agenttree-2")[0].branch_id, "slug:agenttree")
+        self.assertEqual(by_label(roots, "worker-agenttree-3")[0].branch_id, "slug:agenttree")
+        idx = {slug: set(names) for slug, names in at.build_live_index(REG).items()}
+        self.assertEqual(at.resolve_slug("worker-agenttree-3", idx), "agenttree")
+        self.assertEqual(at.resolve_slug("worker-agenttree-2", idx), "agenttree")
+
+    def test_4_digit_slug_ambiguity(self):
+        reg = {
+            "decayui": record("working", {"foreman-decayui": {"role": "foreman"},
+                                          "worker-decayui": {"role": "worker"}}),
+            "decayui-2": record("working", {"foreman-decayui-2": {"role": "foreman"},
+                                            "worker-decayui-2": {"role": "worker"}}),
+            "agenttree": REG["agenttree"],
+        }
+        idx = {slug: set(names) for slug, names in at.build_live_index(reg).items()}
+        self.assertEqual(at.resolve_slug("worker-decayui-2", idx), "decayui-2")       # exact
+        self.assertEqual(at.resolve_slug("worker-decayui-2-2", idx), "decayui-2")     # fallback longest
+        self.assertEqual(at.resolve_slug("worker-decayui", idx), "decayui")
+        self.assertEqual(at.resolve_slug("scout-agenttree-2", idx), "agenttree")      # exact
+        bare = {"agenttree": {"foreman-agenttree"}}
+        self.assertEqual(at.resolve_slug("scout-agenttree-2", bare), "agenttree")     # fallback
+        roots = at.build_tree(reg, [agent("worker-decayui-2", "w1:p1", "working"),
+                                   agent("worker-decayui-2-2", "w1:p2", "working")])
+        self.assertEqual(by_label(roots, "worker-decayui-2")[0].branch_id, "slug:decayui-2")
+        self.assertEqual(by_label(roots, "worker-decayui-2-2")[0].branch_id, "slug:decayui-2")
+
+    def test_5_retired_shipped_excluded(self):
+        reg = dict(REG)
+        reg["oldfoo"] = record("shipped", {"foreman-oldfoo": {"role": "foreman"},
+                                           "worker-oldfoo": {"role": "worker"}})
+        reg["deadfoo"] = record("retired", {"worker-deadfoo": {"role": "worker"}})
+        roots = at.build_tree(reg, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("worker-oldfoo", "w2:p1", "idle"),  # live shipped agent -> Unassigned
+        ])
+        self.assertNotIn("slug:oldfoo", branch_ids(roots))
+        self.assertNotIn("slug:deadfoo", branch_ids(roots))
+        leaf = by_label(roots, "worker-oldfoo")[0]
+        self.assertEqual(leaf.branch_id, "unassigned")
+        counts = at.footer_counts(roots)
+        # dead agents of non-live families are not counted dead
+        self.assertNotIn("worker-deadfoo", [l.label for l in leaves(roots)])
+        # dead, counted independently: agenttree scouts (2) + all 5 parity2 = 7
+        self.assertEqual(counts["dead"], 7)
+
+    def test_6_dead_registry_agents(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-parity2", "w6:p94", "idle"),
+            agent("worker-parity2", "w6:p9D", "working"),
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree", "w7:p4S", "working"),
+            agent("scout-agenttree-2", "w7:p4T", "working"),
+        ])
+        dead = [l for l in leaves(roots) if l.pane_id is None]
+        self.assertEqual(sorted(l.label for l in dead),
+                         ["planner-parity2", "reviewer-parity2", "scout-parity2"])
+        for leaf in dead:
+            self.assertEqual(leaf.status, "unknown")
+            self.assertEqual(at.STATUS_ICON[leaf.status], "?")
+            self.assertEqual(leaf.branch_id, "slug:parity2")
+            self.assertFalse(leaf.jumpable)
+        counts = at.footer_counts(roots)
+        self.assertEqual(counts["dead"], 3)
+        self.assertEqual(counts["unknown"], 0)
+
+    def test_7_orphans_and_slug_without_foreman(self):
+        reg = {"noforeman": record("working", {"worker-noforeman": {"role": "worker"}})}
+        roots = at.build_tree(reg, [
+            agent("worker-noforeman", "w1:p1", "working"),
+            agent("worker-ghost", "w1:p2", "working"),  # parseable slug absent
+        ])
+        labels = {b.id: b.label for r in roots for b in r.children}
+        self.assertEqual(labels["slug:noforeman"], "noforeman")
+        self.assertEqual(by_label(roots, "worker-ghost")[0].branch_id, "unassigned")
+
+    def test_8_strangers_and_unnamed(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("randomagent", "w3:p1", "idle"),
+            agent(None, "w3:p2", "working", "Some window"),
+        ])
+        self.assertEqual(by_label(roots, "randomagent")[0].branch_id, "unassigned")
+        unnamed = [l for l in leaves(roots) if l.pane_id == "w3:p2"][0]
+        self.assertEqual(unnamed.branch_id, "unassigned")
+        self.assertEqual(unnamed.label, "w3:p2 Some window")
+        self.assertTrue(unnamed.jumpable)
+
+    def test_9_legacy_string_agents(self):
+        reg = {"foo": record("working", {"foreman": "foreman-foo", "worker": "worker-foo"})}
+        roots = at.build_tree(reg, [agent("foreman-foo", "w1:p1", "done"),
+                                   agent("worker-foo", "w1:p2", "working")])
+        self.assertEqual(by_label(roots, "worker-foo")[0].branch_id, "slug:foo")
+        self.assertEqual(by_label(roots, "worker-foo")[0].role, "worker")
+        labels = {b.id: b.label for r in roots for b in r.children}
+        self.assertEqual(labels["slug:foo"], "foreman-foo")
+
+    def test_10_invariant_every_pane_and_agent_once(self):
+        reg = dict(REG)
+        reg["old"] = record("retired", {"worker-old": {"role": "worker"}})
+        rows = [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree-2", "w7:p4T", "working"),
+            agent("worker-parity2", "w6:p9D", "working"),
+            agent("stranger-x", "w1:p1", "blocked"),
+            agent(None, "w1:p2", "idle", "Win"),
+            agent("worker-old", "w1:p3", "idle"),
+        ]
+        roots = at.build_tree(reg, rows)
+        leaf_panes = [l.pane_id for l in leaves(roots) if l.pane_id is not None]
+        self.assertEqual(sorted(leaf_panes), sorted(r["pane_id"] for r in rows))
+        self.assertEqual(len(leaf_panes), len(set(leaf_panes)))
+        leaf_labels = [l.label for l in leaves(roots)]
+        for slug, names in at.build_live_index(reg).items():
+            for name in names:
+                self.assertEqual(leaf_labels.count(name), 1, name)
+
+
+class OrderingFoldTests(unittest.TestCase):
+    def test_11_child_order_status_then_role_then_name(self):
+        reg = {"ord": record("working", {
+            "foreman-ord": {"role": "foreman"}, "planner-ord": {"role": "planner"},
+            "worker-ord": {"role": "worker"}, "reviewer-ord": {"role": "reviewer"},
+            "scout-ord": {"role": "scout"}})}
+        roots = at.build_tree(reg, [
+            agent("scout-ord", "w1:p5", "working"),
+            agent("reviewer-ord", "w1:p4", "working"),
+            agent("worker-ord", "w1:p3", "working"),
+            agent("planner-ord", "w1:p2", "working"),
+            agent("foreman-ord", "w1:p1", "blocked"),
+            # foreman dead? no live blocked first anyway
+        ])
+        branch = [b for r in roots for b in r.children if b.id == "slug:ord"][0]
+        self.assertEqual([l.label for l in branch.children],
+                         ["foreman-ord", "planner-ord", "worker-ord", "reviewer-ord", "scout-ord"])
+        # dead sinks last even with foreman role
+        roots2 = at.build_tree(reg, [agent("worker-ord", "w1:p3", "idle")])
+        branch2 = [b for r in roots2 for b in r.children if b.id == "slug:ord"][0]
+        self.assertEqual(branch2.children[-1].label, "scout-ord")
+        self.assertEqual(branch2.children[0].label, "worker-ord")
+
+    def test_12_branch_order_and_unassigned_interleave(self):
+        reg = {
+            "aaa": record("working", {"worker-aaa": {"role": "worker"}}),
+            "mmm": record("working", {"worker-mmm": {"role": "worker"}}),
+            "zzz": record("working", {"worker-zzz": {"role": "worker"}}),
+        }
+        roots = at.build_tree(reg, [
+            agent("worker-aaa", "w1:p1", "working"),
+            agent("worker-mmm", "w1:p2", "idle"),
+            agent("worker-zzz", "w1:p3", "blocked"),
+            agent("stranger-q", "w1:p4", "working"),
+        ])
+        order = branch_ids(roots)
+        self.assertEqual(order[0], "slug:zzz")          # blocked branch first (alpha-last)
+        self.assertLess(order.index("unassigned"), order.index("slug:mmm"))  # interleaved, not buried
+        self.assertEqual(order[-1], "slug:mmm")
+
+    def test_13_fold_toggle_root_and_unknown(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("worker-parity2", "w6:p9D", "working"),
+            agent(None, "w6:p1", "idle", "T"),
+        ])
+        all_rows = at.visible_rows(roots, frozenset())
+        folded = at.toggle_fold(frozenset(), "slug:agenttree")
+        self.assertEqual(folded, frozenset({"slug:agenttree"}))
+        rows = at.visible_rows(roots, folded)
+        self.assertIn("slug:agenttree", [r.id for r in rows])
+        self.assertNotIn("leaf:w7:p4R", [r.id for r in rows])
+        self.assertIn("leaf:w6:p9D", [r.id for r in rows])  # independence
+        self.assertEqual(at.toggle_fold(folded, "slug:agenttree"), frozenset())  # round-trip
+        # root fold-all
+        self.assertEqual([r.id for r in at.visible_rows(roots, {"angel"})], ["angel"])
+        self.assertEqual(at.toggle_fold(frozenset(), "angel"), frozenset({"angel"}))
+        # unassigned fold
+        rows_u = at.visible_rows(roots, {"unassigned"})
+        self.assertNotIn("leaf:w6:p1", [r.id for r in rows_u])
+        # unknown branch-id no-op (toggle and visible)
+        self.assertEqual(at.toggle_fold(frozenset(), "bogus"), frozenset())
+        self.assertEqual([r.id for r in at.visible_rows(roots, {"bogus"})],
+                         [r.id for r in all_rows])
+        # selection preserved by id across rebuild + collapse
+        roots2 = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("worker-parity2", "w6:p9D", "working"),
+            agent(None, "w6:p1", "idle", "T"),
+        ])
+        rows2 = at.visible_rows(roots2, frozenset())
+        idx = at.preserve_selection("leaf:w6:p9D", rows2, 0)
+        self.assertEqual(rows2[idx].id, "leaf:w6:p9D")
+        rows3 = at.visible_rows(roots2, {"slug:parity2"})
+        idx3 = at.preserve_selection("leaf:w6:p9D", rows3, idx)
+        # hidden by the fold: falls back to the clamped old index (2 = slug:agenttree)
+        self.assertEqual(idx, 2)
+        self.assertEqual([r.id for r in rows3],
+                         ["angel", "slug:parity2", "slug:agenttree", "leaf:w7:p4R",
+                          "leaf:dead:scout-agenttree", "leaf:dead:scout-agenttree-2",
+                          "unassigned", "leaf:w6:p1"])
+        self.assertEqual(rows3[idx3].id, "slug:agenttree")
+        self.assertEqual(at.move_selection(rows2, 0, 999), len(rows2) - 1)
+        self.assertEqual(at.move_selection(rows2, 2, -999), 0)
+
+    def test_14_footer_counts_and_formats_exact(self):
+        reg = {"fam": record("working", {"foreman-fam": {"role": "foreman"},
+                                         "worker-fam": {"role": "worker"},
+                                         "scout-fam": {"role": "scout"}})}
+        roots = at.build_tree(reg, [
+            agent("foreman-fam", "w1:p1", "blocked"),
+            agent("worker-fam", "w1:p2", "working"),
+            agent("stranger-z", "w1:p3", "done"),
+            agent(None, "w1:p4", "idle", "T"),
+        ])  # scout-fam dead
+        counts = at.footer_counts(roots)
+        self.assertEqual(counts, {"blocked": 1, "working": 1, "done": 1, "idle": 1,
+                                  "unknown": 0, "live": 4, "dead": 1, "unassigned": 2})
+        wide = at.format_footer(counts, 64)
+        self.assertEqual(wide, "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 1 · unassigned 2")
+        narrow = at.format_footer(counts, 32)
+        self.assertEqual(narrow, "✗1 ●1 ✓1 ○1 ?0 dead:1 unass:2")
+        no_unass = dict(counts, unassigned=0)
+        self.assertEqual(at.format_footer(no_unass, 80),
+                         "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 1")
+        self.assertEqual(at.format_footer(no_unass, 10), "✗1 ●1 ✓1 ○1 ?0 dead:1")
+
+
+class RenderManifestTests(unittest.TestCase):
+    def _rows(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree-2", "w7:p4T", "working"),
+        ])
+        return roots, at.visible_rows(roots, frozenset())
+
+    def test_15_render_widths(self):
+        roots, rows = self._rows()
+        footer = "FOOTER"
+        lines, _ = at.render_lines(rows, 80, 20, 0, 0, footer)
+        self.assertEqual(lines, [
+            ">● Angel",
+            "   ● foreman-agenttree [2/3]",
+            "     ● scout-agenttree-2",
+            "     ✓ foreman-agenttree",
+            "     ? scout-agenttree",
+            "   ? foreman-parity2 [0/5]",
+            "     ? foreman-parity2",
+            "     ? planner-parity2",
+            "     ? worker-parity2",
+            "     ? reviewer-parity2",
+            "     ? scout-parity2",
+            "FOOTER",
+        ])
+        lines, _ = at.render_lines(rows, 32, 10, 0, 0, footer)
+        self.assertTrue(all(at._display_width(line) <= 32 for line in lines), lines)
+        self.assertEqual(lines[-1], "FOOTER")
+        self.assertEqual(lines[0], ">● Angel")
+        lines, _ = at.render_lines(rows, 10, 20, 0, 0, footer)
+        self.assertEqual(lines, [
+            ">● Angel",
+            "   ● fore…",
+            "     ● sc…",
+            "     ✓ fo…",
+            "     ? sc…",
+            "   ? fore…",
+            "     ? fo…",
+            "     ? pl…",
+            "     ? wo…",
+            "     ? re…",
+            "     ? sc…",
+            "FOOTER",
+        ])
+        lines, _ = at.render_lines(rows, 2, 20, 0, 0, footer)
+        self.assertEqual(lines, [">…"] + [" …"] * 10 + ["F…"])
+        lines2, _ = at.render_lines(rows, 2, 10, 0, 0, "x")
+        self.assertEqual(lines2[-1], "x")
+        self.assertTrue(all(at._display_width(l) <= 2 for l in lines2))
+
+    def test_16_height_window_minimal_scroll(self):
+        roots, rows = self._rows()
+        many = []
+        for i in range(10):
+            many.append(agent(f"worker-ghost{i}", f"w1:p{i}", "working"))
+        roots2 = at.build_tree({}, many)
+        rows2 = at.visible_rows(roots2, frozenset())
+        # rows2: root, unassigned, 10 leaves = 12
+        lines, off = at.render_lines(rows2, 40, 5, 0, 0, "F")
+        self.assertEqual(len(lines), 5)  # height-1 data + footer
+        self.assertEqual(off, 0)
+        lines, off = at.render_lines(rows2, 40, 5, 4, off, "F")
+        self.assertEqual(off, 1)  # minimal: selected at bottom edge
+        self.assertTrue(any(">" in l for l in lines))
+        lines, off2 = at.render_lines(rows2, 40, 5, 0, off, "F")
+        self.assertEqual(off2, 0)  # scrolling back up snaps to selected
+        lines, off3 = at.render_lines(rows2, 40, 5, 3, off2, "F")
+        self.assertEqual(off3, 0)  # no movement while visible
+
+    def test_17_manifest_tomllib(self):
+        path = Path(__file__).resolve().parent.parent / "herdr-plugin.toml"
+        data = tomllib.loads(path.read_text())
+        self.assertEqual(data["id"], "agenttree")
+        self.assertEqual(data["name"], "Agent Tree")
+        self.assertEqual(data["version"], "0.1.0")
+        self.assertEqual(data["min_herdr_version"], "0.9.5")
+        self.assertEqual(data["platforms"], ["linux", "macos"])
+        self.assertEqual(len(data["panes"]), 1)
+        pane = data["panes"][0]
+        self.assertEqual(pane["id"], "tree")
+        self.assertEqual(pane["title"], "Agent Tree")
+        self.assertEqual(pane["placement"], "split")
+        self.assertIsInstance(pane["command"], list)
+        self.assertEqual(pane["command"], ["python3", "agent_tree.py", "--ui"])
+        actions = {a["id"]: a for a in data["actions"]}
+        self.assertEqual(actions["toggle"]["title"], "Toggle Agent Tree")
+        self.assertEqual(actions["toggle"]["contexts"], ["global", "tab", "workspace"])
+        self.assertEqual(actions["toggle"]["command"], ["python3", "agent_tree.py", "--toggle"])
+        self.assertEqual({e["on"] for e in data["events"]},
+                         {"tab.created", "tab.focused", "workspace.focused", "workspace.created"})
+        for event in data["events"]:
+            self.assertEqual(event["command"], ["python3", "agent_tree.py", "--ensure"])
+        self.assertEqual(data["startup"][0]["command"], ["python3", "agent_tree.py", "--startup"])
+
+    def test_18_classify_and_derive_and_mouse(self):
+        panes = [
+            {"pane_id": "w1:pFresh", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pExpired", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pTitle", "title": "Agent Tree", "tab_id": "w1:t2"},
+            {"pane_id": "w1:pOther", "title": "shell", "tab_id": "w1:t2"},
+        ]
+        registry = {
+            "w1:pFresh": {"tab_id": "w1:t1", "ts": 1000.0},
+            "w1:pExpired": {"tab_id": "w1:t1", "ts": 900.0},
+            "w9:pGone": {"tab_id": "w9:t1", "ts": 1000.0},
+        }
+        fresh, stale = at.classify_trees(panes, registry, 1010.0)
+        self.assertEqual(fresh, ["w1:pFresh"])
+        # pTitle has a title but NO registry entry: never stale, never closed.
+        self.assertEqual(sorted(stale), ["w1:pExpired"])
+        # snapshot (via pane_id) beats stale context/env ids
+        snapshot = {
+            "panes": [{"pane_id": "w7:p4W", "workspace_id": "w7", "tab_id": "w7:t4W"}],
+            "tabs": [{"tab_id": "w7:t4W", "workspace_id": "w7"}],
+            "focused_tab_id": "w8:t1", "focused_workspace_id": "w8",
+        }
+        ws, tab = at.derive_location("w7:p4W", snapshot, {"tab_id": "w7:t4R", "workspace_id": "w7"})
+        self.assertEqual((ws, tab), ("w7", "w7:t4W"))
+        ws, tab = at.derive_location(None, snapshot, {"tab_id": "w7:t4W"})
+        self.assertEqual((ws, tab), ("w7", "w7:t4W"))
+        ws, tab = at.derive_location(None, snapshot, {})
+        self.assertEqual((ws, tab), ("w8", "w8:t1"))
+        # mouse parse
+        self.assertEqual(at.parse_mouse(b"\x1b[<0;3;2M"), ("press", 0, 3, 2))
+        self.assertEqual(at.parse_mouse(b"\x1b[<64;1;1M"), ("wheel_up", 64, 1, 1))
+        self.assertEqual(at.parse_mouse(b"\x1b[<65;1;1M"), ("wheel_down", 65, 1, 1))
+        self.assertEqual(at.parse_mouse("\x1b[<0;5;4m"), ("release", 0, 5, 4))
+        self.assertIsNone(at.parse_mouse(b"junk"))
+
+
+class FixRoundTests(unittest.TestCase):
+    def test_19_parse_input_lone_esc_unwedges(self):
+        self.assertEqual(at._parse_input(b"\x1b"), ([], b"\x1b"))
+        self.assertEqual(at._parse_input(b"\x1bq"),
+                         ([("key", "other"), ("key", "q")], b""))
+        self.assertEqual(at._parse_input(b"\x1bj"),
+                         ([("key", "other"), ("key", "down")], b""))
+        events, rest = at._parse_input(b"\x1b[")
+        self.assertEqual((events, rest), ([], b"\x1b["))
+        self.assertEqual(at._parse_input(rest + b"A"), ([("key", "up")], b""))
+
+    def test_20_parse_input_partial_mouse_cap(self):
+        self.assertEqual(at._parse_input(b"\x1b[<0;1"), ([], b"\x1b[<0;1"))
+        buf = b"\x1b[<0;" + b"1" * 40
+        self.assertGreater(len(buf), 32)
+        self.assertEqual(at._parse_input(buf), ([], b""))
+        self.assertEqual(at._parse_input(b"q"), ([("key", "q")], b""))
+
+    def test_21_live_rows_exclusion_and_dedup(self):
+        snapshot = {
+            "panes": [
+                {"pane_id": "w1:pTree", "title": "Agent Tree", "tab_id": "w1:t1"},
+                {"pane_id": "w1:pTree2", "title": "Agent Tree", "tab_id": "w1:t2"},
+                {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "unknown"},
+                {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle"},
+                {"pane_id": ["unhashable"], "tab_id": "w1:t1"},
+                {"pane_id": "", "tab_id": "w1:t1"},
+            ],
+            "agents": [
+                {"pane_id": "w1:p1", "name": "worker-x", "agent_status": "working"},
+                {"pane_id": "w1:p9", "name": "scout-y", "agent_status": "idle"},
+            ],
+        }
+        rows = at._live_rows(snapshot, exclude={"w1:pTree", "w1:pTree2"})
+        self.assertEqual([r["pane_id"] for r in rows], ["w1:p1", "w1:p9"])
+        self.assertEqual(rows[0]["name"], "worker-x")       # agent fields win
+        self.assertEqual(rows[0]["agent_status"], "working")
+
+    def test_22_classify_boundaries(self):
+        def pane(pid, **extra):
+            row = {"pane_id": pid, "tab_id": "w1:t1"}
+            row.update(extra)
+            return row
+
+        panes = [
+            pane("w1:pFresh20", title="Agent Tree"),                    # age exactly 20
+            pane("w1:pStale21", title="Agent Tree"),                    # age 21
+            pane("w1:pExpiredNoTitle", title="shell"),                 # expired alone
+            pane("w1:pTitleOnly", title="Agent Tree"),                 # no entry
+            pane("w1:pLabelStale", label="Agent Tree"),                # label corroborates
+            pane("w1:pFutureTitled", title="Agent Tree"),              # future ts
+            pane("w1:pFuturePlain", title="shell"),                    # future ts
+            pane("w1:pStringTsTitled", title="Agent Tree"),            # str ts, no crash
+            pane("w1:pStringTsPlain", title="shell"),                  # str ts
+            pane("w1:pBoolTsTitled", title="Agent Tree"),              # bool ts != numeric
+            pane(["unhashable"], title="Agent Tree"),
+            pane("", title="Agent Tree"),
+        ]
+        registry = {
+            "w1:pFresh20": {"ts": 980.0},
+            "w1:pStale21": {"ts": 979.0},
+            "w1:pExpiredNoTitle": {"ts": 900.0},
+            "w1:pLabelStale": {"ts": 900.0},
+            "w1:pFutureTitled": {"ts": 1100.0},
+            "w1:pFuturePlain": {"ts": 1100.0},
+            "w1:pStringTsTitled": {"ts": "980"},
+            "w1:pStringTsPlain": {"ts": "980"},
+            "w1:pBoolTsTitled": {"ts": True},
+        }
+        fresh, stale = at.classify_trees(panes, registry, 1000.0)
+        self.assertEqual(fresh, ["w1:pFresh20"])
+        self.assertEqual(sorted(stale), ["w1:pBoolTsTitled", "w1:pFutureTitled",
+                                         "w1:pLabelStale", "w1:pStale21",
+                                         "w1:pStringTsTitled"])
+
+    def test_23_registry_path_not_hardcoded(self):
+        src = (Path(__file__).resolve().parent.parent / "agent_tree.py").read_text()
+        self.assertNotIn('"/home/ayman/.local/state/angel/tasks.json"', src)
+        self.assertEqual(at.REGISTRY_PATH,
+                         str(Path.home() / ".local" / "state" / "angel" / "tasks.json"))
+
+    def test_24_parse_pane_id_scout_json(self):
+        stdout = ('{"id":"cli:plugin","result":{"plugin_pane":{"entrypoint":"tree",'
+                  '"pane":{"agent_status":"unknown","cwd":"/home/ayman/.worktrees/agenttree",'
+                  '"focused":false,"foreground_cwd":"/home/ayman/.worktrees/agenttree",'
+                  '"label":"Agent Tree","pane_id":"w7:p5S","revision":0,'
+                  '"scroll":{"max_offset_from_bottom":0,"offset_from_bottom":0,'
+                  '"viewport_rows":47},"tab_id":"w7:t51",'
+                  '"terminal_id":"term_6628714bb170627","workspace_id":"w7"},'
+                  '"plugin_id":"agenttree"},"type":"plugin_pane_opened"}}')
+        self.assertEqual(at.parse_pane_id(stdout), "w7:p5S")
+        self.assertIsNone(at.parse_pane_id("not json"))
+        self.assertIsNone(at.parse_pane_id('{"result":{}}'))
+        self.assertIsNone(at.parse_pane_id(
+            '{"result":{"plugin_pane":{"pane":{"pane_id":""}}}}'))
+
+    def test_25_truncate_display_width(self):
+        self.assertEqual(at._display_width("あい"), 4)
+        self.assertEqual(at._truncate("あいうえお", 5), "あい…")
+        self.assertEqual(at._truncate("éx", 2), "éx")
+        self.assertEqual(at._truncate("abc", 2), "a…")
+
+    def test_26_control_chars_stripped_from_labels(self):
+        roots = at.build_tree({}, [agent(None, "w1:p1", "idle", "Bad\x1b[31mTitle\x07")])
+        leaf = [l for l in leaves(roots) if l.pane_id == "w1:p1"][0]
+        self.assertEqual(leaf.label, "w1:p1 Bad[31mTitle")
+
+    def test_27_close_tree_plugin_only_and_pop_semantics(self):
+        failing = SimpleNamespace(returncode=1, stdout="", stderr="")
+        with mock.patch.object(at, "_run", return_value=failing) as run:
+            self.assertFalse(at._close_tree("w1:p1"))
+            calls = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(calls, [["plugin", "pane", "close", "w1:p1"]])
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(at, "_run", return_value=ok):
+            self.assertTrue(at._close_tree("w1:p1"))
+        state = {"tree_panes": {"w1:p1": {"ts": 1}, "w1:p2": {"ts": 1}}}
+        with mock.patch.object(at, "_close_tree", side_effect=[True, False]), \
+                mock.patch.object(at, "_snapshot",
+                                  return_value={"panes": [{"pane_id": "w1:p2"}]}):
+            at._close_panes(state, ["w1:p1", "w1:p2"])
+        self.assertEqual(state["tree_panes"], {"w1:p2": {"ts": 1}})  # kept: still live
+        with mock.patch.object(at, "_close_tree", return_value=False), \
+                mock.patch.object(at, "_snapshot", return_value={"panes": []}):
+            at._close_panes(state, ["w1:p2"])
+        self.assertEqual(state["tree_panes"], {})  # popped: confirmed gone
+
+    def test_28_state_atomic_save_and_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "state.json"
+            with mock.patch.object(at, "_state_path", return_value=target):
+                at._save_state({"folded": ["angel"], "opt_out_tabs": [], "tree_panes": {}})
+            self.assertEqual(json.loads(target.read_text()),
+                             {"folded": ["angel"], "opt_out_tabs": [], "tree_panes": {}})
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["state.json"])
+        self.assertEqual(at._merge_lists(["a"], ["a", "b"], ["a", "c"]), ["a", "c", "b"])
+        self.assertEqual(at._merge_lists(["t1", "t2"], ["t1"], ["t1", "t2"]), ["t1"])
+        self.assertEqual(
+            at._merge_tree_panes({"p1": {"ts": 1}, "p2": {"ts": 1}},
+                                 {"p1": {"ts": 1}},
+                                 {"p1": {"ts": 99}, "p2": {"ts": 99}, "p3": {"ts": 5}}),
+            {"p1": {"ts": 99}, "p3": {"ts": 5}})
+
+    def test_29_one_render_registry_none_exits_2(self):
+        with mock.patch.object(at, "_snapshot", return_value={"panes": [], "agents": []}), \
+                mock.patch.object(at, "_registry", return_value=None):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = at._one_render()
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue().strip(), "Agent Tree — waiting for herdr")
+
+    def test_30_dedupe_after_open_converges_on_first_fresh(self):
+        now = at.time.time()
+        state = {"tree_panes": {"w1:pNew": {"tab_id": "w1:t1", "ts": now}}}
+        rescan = {"panes": [
+            {"pane_id": "w1:pOld", "title": "Agent Tree", "tab_id": "w1:t1"},
+            {"pane_id": "w1:pNew", "title": "Agent Tree", "tab_id": "w1:t1"},
+        ]}
+        closed = []
+
+        def fake_close(pane_id):
+            closed.append(pane_id)
+            return True
+
+        disk = {"tree_panes": {"w1:pOld": {"tab_id": "w1:t1", "ts": now}}}
+        with mock.patch.object(at.time, "sleep", return_value=None), \
+                mock.patch.object(at, "_snapshot", return_value=rescan), \
+                mock.patch.object(at, "_load_state", return_value=disk), \
+                mock.patch.object(at, "_close_tree", side_effect=fake_close):
+            at._dedupe_after_open(state, "w1:t1", "w1:pNew")
+        # Both racing ensures reload the same registry and keep the same
+        # first fresh pane; the extra (here the just-opened one) is closed.
+        self.assertEqual(closed, ["w1:pNew"])
+        self.assertNotIn("w1:pNew", state["tree_panes"])
+        self.assertIn("w1:pOld", state["tree_panes"])
+        self.assertEqual(state.get("_deleted_panes"), {"w1:pNew"})
+
+    def test_31_sink_guards_skip_bad_pane_ids(self):
+        with mock.patch.object(at, "_run") as run:
+            self.assertFalse(at._close_tree("-x"))
+            self.assertFalse(at._close_tree(123))
+            self.assertFalse(at._close_tree(None))
+            at._jump("-x")
+            at._jump(123)
+            at._heartbeat("-x")
+            at._heartbeat(None)
+            run.assert_not_called()
+        with mock.patch.object(at, "_run") as run:
+            at._jump("w1:p1")
+            at._heartbeat("w1:p1")
+            self.assertEqual([c.args[0] for c in run.call_args_list], [
+                ["agent", "focus", "w1:p1"],
+                ["pane", "report-metadata", "w1:p1", "--source", "agenttree",
+                 "--ttl-ms", "20000", "--title", "Agent Tree"],
+            ])
+
+    def test_32_parse_pane_id_recursive_and_open_fallback(self):
+        self.assertEqual(at.parse_pane_id('{"pane_id":"w1:pTop"}'), "w1:pTop")
+        self.assertEqual(at.parse_pane_id('{"a":[{"b":{"pane_id":"w1:pNest"}}]}'),
+                         "w1:pNest")
+        self.assertEqual(at.parse_pane_id(
+            '{"pane_id":"-bad","x":{"pane_id":"w1:pGood"}}'), "w1:pGood")
+        self.assertEqual(at.parse_pane_id(
+            '{"pane_id":"w1:pOther","result":{"plugin_pane":{"pane":{"pane_id":"w1:pScout"}}}}'),
+            "w1:pScout")
+        ok = SimpleNamespace(returncode=0, stdout="not json", stderr="")
+        snap = {"panes": [{"pane_id": "w1:p1"}]}
+        with mock.patch.object(at, "_run", return_value=ok), \
+                mock.patch.object(at, "_snapshot", return_value={
+                    "panes": [{"pane_id": "w1:p1"}, {"pane_id": "w1:pNew"}]}):
+            self.assertEqual(at._open_tree(snap, "w1", "w1:t1"), "w1:pNew")
+        with mock.patch.object(at, "_run", return_value=ok), \
+                mock.patch.object(at, "_snapshot", return_value={
+                    "panes": [{"pane_id": "w1:p1"}, {"pane_id": "w1:pA"},
+                              {"pane_id": "w1:pB"}]}):
+            self.assertIsNone(at._open_tree(snap, "w1", "w1:t1"))
+
+    def test_33_trees_in_tab_skips_unhashable_pane_ids(self):
+        now = at.time.time()
+        snapshot = {"panes": [
+            {"pane_id": ["unhashable"], "tab_id": "w1:t1"},
+            {"pane_id": "w1:p1", "title": "Agent Tree", "tab_id": "w1:t1"},
+        ]}
+        fresh, stale = at._trees_in_tab(
+            snapshot, "w1:t1", {"w1:p1": {"tab_id": "w1:t1", "ts": now}})
+        self.assertEqual(fresh, ["w1:p1"])
+        self.assertEqual(stale, [])
+
+
+class MultiAngelTests(unittest.TestCase):
+    def _four_angel_roots(self):
+        return at.build_tree(REG, [
+            angel("w6", status="done"), angel("w7", status="blocked"),
+            angel("w8", status="idle"), angel("w9", status="done"),
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("scout-agenttree", "w7:p4S", "working"),
+            agent("foreman-parity2", "w6:p94", "idle"),
+            agent("worker-parity2", "w6:p9D", "working"),
+        ])
+
+    def test_34_four_angels_multiple_roots(self):
+        roots = self._four_angel_roots()
+        self.assertEqual([r.id for r in roots],
+                         ["angel:w6", "angel:w7", "angel:w8", "angel:w9"])
+        self.assertEqual([r.label for r in roots],
+                         ["Angel w6", "Angel w7", "Angel w8", "Angel w9"])
+        self.assertEqual([r.pane_id for r in roots],
+                         ["w6:p1", "w7:p1", "w8:p1", "w9:p1"])
+        # w6/w7 aggregate live descendants (working beats idle/done); w8/w9 have
+        # no descendants, so they take their Angel row status (idle/done).
+        self.assertEqual([r.status for r in roots],
+                         ["working", "working", "idle", "done"])
+        self.assertTrue(all(not r.jumpable for r in roots))
+        slug_sets = [{b.id for b in r.children} for r in roots]
+        self.assertEqual(slug_sets, [{"slug:parity2"}, {"slug:agenttree"}, set(), set()])
+        self.assertNotIn("angel", [r.id for r in roots])
+        self.assertTrue({f"w{i}:p1" for i in range(6, 10)}.isdisjoint(
+            l.pane_id for l in leaves(roots)))
+        self.assertEqual(at.footer_counts(roots)["live"], 4)
+
+    def test_35_no_angel_in_unassigned(self):
+        roots = self._four_angel_roots()
+        angel_panes = {f"w{i}:p1" for i in range(6, 10)}
+        self.assertTrue(angel_panes.isdisjoint(l.pane_id for l in leaves(roots)))
+        self.assertTrue(angel_panes.isdisjoint(
+            l.pane_id for l in leaves(roots) if l.branch_id == "unassigned"))
+        roots2 = at.build_tree(REG, [angel("w6"), agent(None, "w6:p2", "working", "Win")])
+        leaf = [l for l in leaves(roots2) if l.pane_id == "w6:p2"][0]
+        self.assertEqual(leaf.branch_id, "unassigned")
+        self.assertNotIn("w6:p1", [l.pane_id for l in leaves(roots2)])
+
+    def test_36_family_under_own_workspace_angel(self):
+        reg = {
+            "fam6": record("working", {"foreman-fam6": {"role": "foreman"},
+                                       "worker-fam6": {"role": "worker"}}),
+            "fam8": record("working", {"foreman-fam8": {"role": "foreman"},
+                                       "worker-fam8": {"role": "worker"}}),
+        }
+        roots = at.build_tree(reg, [
+            angel("w6"), angel("w8"),
+            agent("foreman-fam6", "w6:p2", "working"),
+            agent("foreman-fam8", "w8:p2", "working"),
+        ])
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w8"])
+        by_root = {r.id: {b.id for b in r.children} for r in roots}
+        self.assertEqual(by_root, {"angel:w6": {"slug:fam6"}, "angel:w8": {"slug:fam8"}})
+
+    def test_37_single_angel_one_root(self):
+        reg = {"fam7": record("working", {"foreman-fam7": {"role": "foreman"},
+                                          "worker-fam7": {"role": "worker"}})}
+        roots = at.build_tree(reg, [
+            angel("w7"),
+            agent("foreman-fam7", "w7:p2", "working"),
+        ])
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].id, "angel:w7")
+        rows = at.visible_rows(roots, frozenset())
+        self.assertEqual([r.id for r in rows if r.kind == "root"], ["angel:w7"])
+
+    def test_38_zero_angels_fallback_root(self):
+        roots = at.build_tree(REG, [
+            agent("foreman-agenttree", "w7:p4R", "done"),
+            agent("worker-parity2", "w6:p9D", "working"),
+        ])
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0].id, "angel")
+        self.assertEqual(roots[0].label, "Angel")
+        self.assertIsNone(roots[0].pane_id)
+        self.assertFalse(roots[0].jumpable)
+        self.assertEqual({b.id for b in roots[0].children},
+                         {"slug:agenttree", "slug:parity2"})
+
+    def test_39_fallback_orphan_and_dead_family(self):
+        reg = {
+            "fam6": record("working", {"foreman-fam6": {"role": "foreman"},
+                                       "worker-fam6": {"role": "worker"}}),
+            "fam7": record("working", {"foreman-fam7": {"role": "foreman"},
+                                       "worker-fam7": {"role": "worker"}}),
+            "famdead": record("working", {"foreman-famdead": {"role": "foreman"},
+                                          "worker-famdead": {"role": "worker"}}),
+        }
+        roots = at.build_tree(reg, [
+            angel("w7"),
+            agent("foreman-fam7", "w7:p2", "working"),
+            agent("foreman-fam6", "w6:p2", "working"),
+        ])
+        self.assertEqual([r.id for r in roots], ["angel:w7", "angel"])
+        self.assertEqual({b.id for b in roots[0].children}, {"slug:fam7"})
+        self.assertEqual({b.id for b in roots[1].children},
+                         {"slug:fam6", "slug:famdead"})
+
+    def test_40_angel_detection_negatives_and_tree_drop(self):
+        w3 = angel("w3"); w3["tab_id"] = "w3:t2"
+        w5 = angel("w5"); w5["workspace_id"] = "wX"
+        w6 = angel("w6"); w6["interactive_ready"] = True
+        w8 = angel("w8"); w8["label"] = "Agent Tree"
+        roots = at.build_tree({}, [
+            agent("stranger-one", "w1:p1", "working"),
+            {"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2",
+             "agent_status": "unknown"},
+            w3,
+            angel("w4", pane="w4:p2"),
+            w5,
+            w6,
+            angel("w7", title="Agent Tree"),
+            w8,
+        ])
+        self.assertEqual([r.id for r in roots], ["angel"])
+        pane_ids = [l.pane_id for l in leaves(roots)]
+        self.assertNotIn("w7:p1", pane_ids)
+        self.assertNotIn("w8:p1", pane_ids)
+        by_pane = {l.pane_id: l for l in leaves(roots) if l.pane_id}
+        for pid in ("w1:p1", "w2:p1", "w3:p1", "w4:p2", "w5:p1", "w6:p1"):
+            self.assertEqual(by_pane[pid].branch_id, "unassigned", pid)
+
+    def test_41_per_root_fold(self):
+        reg = {
+            "fam6": record("working", {"foreman-fam6": {"role": "foreman"}}),
+            "fam7": record("working", {"foreman-fam7": {"role": "foreman"}}),
+        }
+        roots = at.build_tree(reg, [
+            angel("w6"), angel("w7"),
+            agent("foreman-fam6", "w6:p2", "working"),
+            agent("foreman-fam7", "w7:p2", "working"),
+        ])
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w7"])
+        ids = [r.id for r in at.visible_rows(roots, {"angel:w6"})]
+        self.assertIn("angel:w6", ids)
+        self.assertNotIn("slug:fam6", ids)
+        self.assertNotIn("leaf:w6:p2", ids)
+        self.assertIn("leaf:w7:p2", ids)
+        folded = at.toggle_fold(frozenset(), "angel:w6")
+        self.assertEqual(folded, frozenset({"angel:w6"}))
+        self.assertEqual(at.toggle_fold(folded, "angel:w6"), frozenset())
+        self.assertEqual(at.toggle_fold(frozenset(), "angel:"), frozenset())
+        self.assertEqual(at.toggle_fold(folded, "angel:"), folded)
+        self.assertEqual(at.toggle_fold(frozenset(), "bogus"), frozenset())
+
+    def test_42_footer_counts_multi_root(self):
+        reg = {
+            "fam6": record("working", {"foreman-fam6": {"role": "foreman"},
+                                       "worker-fam6": {"role": "worker"},
+                                       "scout-fam6": {"role": "scout"}}),
+            "fam7": record("working", {"foreman-fam7": {"role": "foreman"},
+                                       "worker-fam7": {"role": "worker"}}),
+        }
+        roots = at.build_tree(reg, [
+            angel("w6"), angel("w7"),
+            agent("foreman-fam6", "w6:p2", "blocked"),
+            agent("worker-fam6", "w6:p3", "working"),
+            agent("foreman-fam7", "w7:p2", "done"),
+            agent("stranger-z", "w9:p9", "idle"),
+        ])  # scout-fam6 + worker-fam7 dead
+        counts = at.footer_counts(roots)
+        self.assertEqual(counts, {"blocked": 1, "working": 1, "done": 1, "idle": 1,
+                                  "unknown": 0, "live": 4, "dead": 2, "unassigned": 1})
+        self.assertEqual(at.format_footer(counts, 64),
+                         "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 2 · unassigned 1")
+        self.assertEqual(at.format_footer(counts, 32),
+                         "✗1 ●1 ✓1 ○1 ?0 dead:2 unass:1")
+
+    def test_43_dead_only_root_uses_angel_status(self):
+        reg = {"fam8": record("working", {"foreman-fam8": {"role": "foreman"},
+                                          "worker-fam8": {"role": "worker"}})}
+        # Named row without a pane: joins fam8 to w8 via tier2 but is not a
+        # live leaf, so every descendant is dead and the root must fall back
+        # to its Angel row status rather than _branch_status ("unknown").
+        joiner = {"name": "worker-fam8", "workspace_id": "w8",
+                  "agent_status": "working"}
+        roots = at.build_tree(reg, [angel("w8", status="done"), joiner])
+        self.assertEqual([r.id for r in roots], ["angel:w8"])
+        self.assertEqual({b.id for b in roots[0].children}, {"slug:fam8"})
+        desc = [l for b in roots[0].children for l in b.children]
+        self.assertTrue(desc)
+        self.assertTrue(all(l.pane_id is None for l in desc))
+        self.assertEqual(roots[0].status, "done")
+
+    def test_44_tier2_join_dead_foreman_live_worker(self):
+        reg = {"fam6": record("working", {"foreman-fam6": {"role": "foreman"},
+                                          "worker-fam6": {"role": "worker"}})}
+        roots = at.build_tree(reg, [
+            angel("w6"),
+            agent("worker-fam6", "w6:p2", "working"),
+        ])  # foreman-fam6 absent/dead: tier1 misses, tier2 (worker) joins w6
+        self.assertEqual([r.id for r in roots], ["angel:w6"])
+        self.assertEqual({b.id for b in roots[0].children}, {"slug:fam6"})
+        self.assertNotIn("angel", [r.id for r in roots])
+        worker = by_label(roots, "worker-fam6")[0]
+        self.assertEqual(worker.pane_id, "w6:p2")
+        foreman = by_label(roots, "foreman-fam6")[0]
+        self.assertIsNone(foreman.pane_id)
+
+    def test_45_duplicate_and_session_only_angels(self):
+        dup1 = angel("w6", status="working")
+        dup2 = angel("w6", status="done")
+        session_only = {"pane_id": "w9:p1", "tab_id": "w9:t1",
+                        "workspace_id": "w9", "agent_status": "idle",
+                        "agent_session": {"agent": "opencode"}}
+        roots = at.build_tree({}, [dup1, dup2, session_only])
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w9"])
+        self.assertEqual([r.pane_id for r in roots], ["w6:p1", "w9:p1"])
+        # first duplicate wins (working, not dup2's done); session-only is idle
+        self.assertEqual([r.status for r in roots], ["working", "idle"])
+        self.assertEqual(leaves(roots), [])
+
+    def test_46_legacy_fold_mixed_tree_only_fallback(self):
+        reg = {
+            "fam6": record("working", {"foreman-fam6": {"role": "foreman"}}),
+            "fam7": record("working", {"foreman-fam7": {"role": "foreman"}}),
+        }
+        roots = at.build_tree(reg, [
+            angel("w7"),
+            agent("foreman-fam7", "w7:p2", "working"),
+            agent("foreman-fam6", "w6:p2", "working"),  # orphan -> fallback
+        ])
+        self.assertEqual([r.id for r in roots], ["angel:w7", "angel"])
+        ids = [r.id for r in at.visible_rows(roots, {"angel"})]
+        self.assertEqual(ids, ["angel:w7", "slug:fam7", "leaf:w7:p2", "angel"])
+        self.assertNotIn("slug:fam6", ids)
+        self.assertNotIn("leaf:w6:p2", ids)
+
+
+if __name__ == "__main__":
+    unittest.main()

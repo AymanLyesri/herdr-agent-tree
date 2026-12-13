@@ -1,0 +1,36 @@
+id = "agenttree"
+name = "Agent Tree"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "tree"
+title = "Agent Tree"
+placement = "split"
+command = ["python3", "agent_tree.py", "--ui"]
+
+[[actions]]
+id = "toggle"
+title = "Toggle Agent Tree"
+contexts = ["global", "tab", "workspace"]
+command = ["python3", "agent_tree.py", "--toggle"]
+
+[[events]]
+on = "tab.created"
+command = ["python3", "agent_tree.py", "--ensure"]
+
+[[events]]
+on = "tab.focused"
+command = ["python3", "agent_tree.py", "--ensure"]
+
+[[events]]
+on = "workspace.focused"
+command = ["python3", "agent_tree.py", "--ensure"]
+
+[[events]]
+on = "workspace.created"
+command = ["python3", "agent_tree.py", "--ensure"]
+
+[[startup]]
+command = ["python3", "agent_tree.py", "--startup"]
