@@ -1520,7 +1520,7 @@ class SidebarSyncTests(unittest.TestCase):
                     for pane, text, rank in at.sidebar_assignments(self._reg(), self._rows())]
         with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(at, "_registry", return_value=self._reg()), \
-                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
                 mock.patch.object(at, "_apply_agent_view", return_value=None) as view, \
                 mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
             self.assertEqual(at._sync(), 0)
@@ -1533,7 +1533,7 @@ class SidebarSyncTests(unittest.TestCase):
                             ("-bad", "y", "2"), (123, "z", "3")]
         with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(at, "_registry", return_value=self._reg()), \
-                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
                 mock.patch.object(at, "sidebar_assignments", return_value=fake_assignments), \
                 mock.patch.object(at, "_apply_agent_view", return_value=None), \
                 mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
@@ -1571,10 +1571,16 @@ class SidebarSyncTests(unittest.TestCase):
             def sendall(self, data):
                 sent.append(data)
 
+            def recv(self, size):
+                return b'{"active":true}\n'
+
         fake = FakeSock()
+        err = io.StringIO()
         with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
-                mock.patch.object(at.socket, "socket", return_value=fake) as sock_cls:
-            at._apply_agent_view()
+                mock.patch.object(at.socket, "socket", return_value=fake) as sock_cls, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._apply_agent_view(), 0)
+        self.assertEqual(err.getvalue(), "")
         sock_cls.assert_called_once_with(at.socket.AF_UNIX, at.socket.SOCK_STREAM)
         self.assertEqual(fake.path, "/tmp/fake-herdr.sock")
         self.assertEqual(len(sent), 1)
@@ -1585,15 +1591,17 @@ class SidebarSyncTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/nonexistent/herdr.sock"}), \
                 mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(at, "_registry", return_value=self._reg()), \
-                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
                 mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run, \
                 contextlib.redirect_stderr(err):
             self.assertEqual(at._sync(), 0)
             self.assertTrue(run.call_args_list)  # metadata still attempted
         self.assertIn("agent.view.set failed", err.getvalue())
         env = {k: v for k, v in os.environ.items() if k != "HERDR_SOCKET_PATH"}
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertIsNone(at._apply_agent_view())
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(err):
+            self.assertEqual(at._apply_agent_view(), 0)
+        self.assertEqual(err.getvalue(), "")
 
     def test_71_readme_sidebar_config(self):
         readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
@@ -1646,7 +1654,7 @@ class SidebarSyncTests(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(at, "_registry", return_value=self._reg()), \
-                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
                 mock.patch.object(at, "_apply_agent_view", return_value=None) as view, \
                 mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="boom")) as run, \
                 contextlib.redirect_stderr(err):
@@ -1660,11 +1668,283 @@ class SidebarSyncTests(unittest.TestCase):
         rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3"),
                 agent("stranger-tree", "w6:pTree")]
         snapshot = {"panes": rows, "agents": rows}
-        with mock.patch.object(at, "_tree_exclude", return_value={"w6:pTree"}) as excl:
+        with mock.patch.object(at, "_sidebar_exclude", return_value={"w6:pTree"}) as excl:
             got = at.sidebar_assignments(self._reg(), snapshot)
         excl.assert_called_once_with()
         self.assertEqual([p for p, _, _ in got], ["w6:p1", "w6:p2", "w6:p3"])
         self.assertNotIn("stranger-tree", " ".join(t for _, t, _ in got))
+
+    def test_76_focused_pane_herdr_pane_id_not_excluded_from_sidebar(self):
+        rows = self._rows()
+        snapshot = {"panes": rows, "agents": rows}
+        empty_state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+        expected = [["pane", "report-metadata", pane, "--source", "agenttree",
+                     "--token", f"tree={text}", "--token", f"tree_rank={rank}"]
+                    for pane, text, rank in at.sidebar_assignments(self._reg(), rows)]
+        # _sync-level: HERDR_PANE_ID is a live agent pane; it must still sync.
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w6:p2"}), \
+                mock.patch.object(at, "_load_state", return_value=empty_state), \
+                mock.patch.object(at, "_snapshot", return_value=snapshot), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_apply_agent_view", return_value=0), \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(at._sync(), 0)
+        self.assertEqual([c.args[0] for c in run.call_args_list], expected)
+        self.assertIn("w6:p2", [argv[2] for argv in expected])
+        # dict-input level: same pane included, ranks contiguous over agent panes
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w6:p2"}), \
+                mock.patch.object(at, "_load_state", return_value=empty_state):
+            got = at.sidebar_assignments(self._reg(), snapshot)
+        self.assertEqual([p for p, _, _ in got],
+                         ["w6:p1", "w6:p2", "w6:p3", "w7:p1", "w7:p2", "w7:p3", "w9:p9"])
+        self.assertEqual([r for _, _, r in got], [str(i) for i in range(7)])
+
+    def test_77_plain_pane_no_assignment_contiguous_ranks(self):
+        plain = {"pane_id": "w9:pPlain", "title": "shell",
+                 "workspace_id": "w9", "tab_id": "w9:t1"}
+        rows = self._rows() + [plain]
+        expected = [
+            ("w6:p1", "\u251c\u2500 Angel w6", "0"),
+            ("w6:p2", "\u2502 \u2514\u2500 foreman-alpha [2/3]", "1"),
+            ("w6:p3", "\u2502   \u2514\u2500 worker-alpha", "2"),
+            ("w7:p1", "\u2570\u2500 Angel w7", "3"),
+            ("w7:p2", "  \u2514\u2500 foreman-beta [2/3]", "4"),
+            ("w7:p3", "    \u2514\u2500 worker-beta", "5"),
+            ("w9:p9", "    \u2514\u2500 stranger-x", "6"),
+        ]
+        self.assertEqual(at.sidebar_assignments(self._reg(), rows), expected)
+        snapshot = {"panes": rows, "agents": self._rows()}
+        with mock.patch.object(at, "_sidebar_exclude", return_value=set()):
+            self.assertEqual(at.sidebar_assignments(self._reg(), snapshot), expected)
+        # _sync level: plain pane in panes but not in snapshot agents -> no token
+        with mock.patch.object(at, "_snapshot", return_value=snapshot), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
+                mock.patch.object(at, "_apply_agent_view", return_value=0), \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(at._sync(), 0)
+        called = [c.args[0] for c in run.call_args_list]
+        self.assertEqual([argv[2] for argv in called], [p for p, _, _ in expected])
+        self.assertNotIn("w9:pPlain", [argv[2] for argv in called])
+        self.assertEqual([argv[-1] for argv in called],
+                         [f"tree_rank={r}" for _, _, r in expected])
+
+    def test_78_agent_view_reply_validation_failopen(self):
+        cases = [
+            (b'{"active":true}\n', ""),
+            (b'{"result":{"active":true}}\n', ""),
+            (b'{"data":{"active":true}}\n', ""),
+            (b'{"error":"boom-err"}\n', "boom-err"),
+            (b'{"active":false}\n', "inactive"),
+            (b'{}\n', "missing-active"),
+            (b'not-json\n', "invalid"),
+            (b'', "empty"),
+        ]
+        for reply, needle in cases:
+            with self.subTest(reply=reply):
+                class FakeSock:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                    def settimeout(self, value):
+                        pass
+
+                    def connect(self, path):
+                        pass
+
+                    def sendall(self, data):
+                        pass
+
+                    def recv(self, size):
+                        if getattr(self, "_seen", False):
+                            return b""
+                        self._seen = True
+                        return reply
+
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                        mock.patch.object(at.socket, "socket", return_value=FakeSock()), \
+                        contextlib.redirect_stderr(err):
+                    self.assertEqual(at._apply_agent_view(), 0)
+                if needle:
+                    self.assertIn("agent.view.set", err.getvalue())
+                    self.assertIn(needle, err.getvalue())
+                else:
+                    self.assertEqual(err.getvalue(), "")
+        # chunked reply across recv calls still parses
+        chunks = iter([b'{"active":', b'true}\n'])
+
+        class ChunkSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, path):
+                pass
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, size):
+                return next(chunks, b"")
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                mock.patch.object(at.socket, "socket", return_value=ChunkSock()), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._apply_agent_view(), 0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_79_agent_view_nested_error_warns(self):
+        cases = [
+            (b'{"result":{"error":"boom","active":true}}\n', "boom"),
+            (b'{"result":{"error":"boom"}}\n', "boom"),
+            (b'{"data":{"error":"boom-data","active":true}}\n', "boom-data"),
+        ]
+        for reply, needle in cases:
+            with self.subTest(reply=reply):
+                class FakeSock:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                    def settimeout(self, value):
+                        pass
+
+                    def connect(self, path):
+                        pass
+
+                    def sendall(self, data):
+                        pass
+
+                    def recv(self, size):
+                        if getattr(self, "_seen", False):
+                            return b""
+                        self._seen = True
+                        return reply
+
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                        mock.patch.object(at.socket, "socket", return_value=FakeSock()), \
+                        contextlib.redirect_stderr(err):
+                    self.assertEqual(at._apply_agent_view(), 0)
+                self.assertIn("agent.view.set error", err.getvalue())
+                self.assertIn(needle, err.getvalue())
+                self.assertNotIn("missing-active", err.getvalue())
+
+    def test_80_agent_view_oversized_reply_warns_and_terminates(self):
+        class StreamSock:
+            def __init__(self):
+                self.calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, path):
+                pass
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, size):
+                self.calls += 1
+                if self.calls > 25:
+                    return b""
+                return b"x" * 4096
+
+        sock = StreamSock()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                mock.patch.object(at.socket, "socket", return_value=sock), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._apply_agent_view(), 0)
+        self.assertIn("agent.view.set", err.getvalue())
+        self.assertIn("oversized", err.getvalue())
+        self.assertLessEqual(sock.calls, 25)
+
+    def test_81_markerless_snapshot_agent_pane_syncs(self):
+        marker = {"pane_id": "w6:pMarker", "workspace_id": "w6", "tab_id": "w6:t1"}
+        snapshot = {"panes": [dict(marker)], "agents": [dict(marker)]}
+        empty_state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w6:pMarker"}), \
+                mock.patch.object(at, "_load_state", return_value=empty_state), \
+                mock.patch.object(at, "_snapshot", return_value=snapshot), \
+                mock.patch.object(at, "_registry", return_value={}), \
+                mock.patch.object(at, "_apply_agent_view", return_value=0), \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(at._sync(), 0)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["pane", "report-metadata", "w6:pMarker", "--source", "agenttree",
+             "--token", "tree=    \u2514\u2500 w6:pMarker", "--token", "tree_rank=0"],
+        ])
+
+    def test_82_agent_view_overall_read_deadline_times_out(self):
+        class DripSock:
+            def __init__(self):
+                self.calls = 0
+                self.timeouts = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, path):
+                pass
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, size):
+                self.calls += 1
+                if self.calls > 10:
+                    return b""
+                return b"x"
+
+        mono_calls = {"n": 0}
+
+        def fake_monotonic():
+            mono_calls["n"] += 1
+            if mono_calls["n"] == 1:
+                return 0.0
+            if mono_calls["n"] == 2:
+                return 0.5
+            return 3.0
+
+        sock = DripSock()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                mock.patch.object(at.socket, "socket", return_value=sock), \
+                mock.patch.object(at.time, "monotonic", side_effect=fake_monotonic), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._apply_agent_view(), 0)
+        self.assertIn("agent.view.set failed:", err.getvalue())
+        self.assertIn("timeout", err.getvalue())
+        self.assertEqual(sock.calls, 1)
+        self.assertLessEqual(sock.calls, 10)
+        self.assertTrue(sock.timeouts)
+        self.assertTrue(all(t <= 2.0 for t in sock.timeouts))
+        self.assertIn(1.5, sock.timeouts)
 
 
 if __name__ == "__main__":
