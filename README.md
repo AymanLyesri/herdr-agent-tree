@@ -59,10 +59,13 @@ rows = [["state_icon", "$tree"]]
    `(pane_id, tree_text, tree_rank)` assignment per live agent pane, the
    Angel roots first by workspace, then each root's foreman branches and
    their live leaves in tree encounter order (`├─ Angel w6`,
-   `╰─ Angel w7`, `│ └─ foreman-x [2/3]`, `│   └─ worker-x`:
+   `│ └─ foreman-x [2/3]`, `│   └─ worker-x`, `╰─ Angel w7`,
+   `│ └─ foreman-y [2/3]`, `│   └─ worker-y`:
    roots `├─` (all but last) / `╰─` (last); branches/leaves use
-   `├─`/`└─` connectors with `│ `/`  ` ancestor continuation
-   by depth). Unassigned live agents come last.
+   `├─`/`└─` connectors with a visible `│` rail at column 0 (Herdr
+   trims leading whitespace, so no text relies on leading spaces) and
+   `│ `/`  ` ancestor continuation by depth). Unassigned live agents
+   come last.
 2. Branch lines append ` [<live>/<total>]` counting live vs total registry
    agents in that branch; a dead or unsafe foreman's branch line is anchored
    on its first emittable live leaf. Dead registry agents (no live pane)
@@ -83,7 +86,7 @@ rows = [["state_icon", "$tree"]]
    sync still returns 0 (fail-open).
 
 ```json
-{"method": "agent.view.set", "params": {"source": "plugin:agenttree", "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}], "filter": {"op": "exists", "field": {"token": "tree"}}, "label": "agent-tree"}}
+{"id": "agenttree-view", "method": "agent.view.set", "params": {"source": "plugin:agenttree", "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}], "filter": {"op": "exists", "field": {"token": "tree"}}, "label": "agent-tree"}}
 ```
 
 Manifest hooks (all `--sync`, idempotent): `pane.agent_status_changed`,

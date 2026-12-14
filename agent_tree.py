@@ -486,7 +486,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         conn = "\u2514" if is_last else "\u251c"
         cont = "  " if is_last else "\u2502 "
         root_id = root.id if root is not None else None
-        root_cont = "\u2502 " if root_id in emitted_root_ids and root_id != last_root_id else "  "
+        root_cont = "\u2502 " if root_id in emitted_root_ids and root_id != last_root_id else "\u2502 "
         branch_prefix = (f"{root_cont}{conn}\u2500 {branch.label} "
                          f"[{branch.live_children}/{branch.total_children}]")
         anchor = None
@@ -960,7 +960,7 @@ def _heartbeat(pane_id):
 
 
 def _agent_view_payload():
-    return {"method": "agent.view.set", "params": {
+    return {"id": "agenttree-view", "method": "agent.view.set", "params": {
         "source": "plugin:agenttree",
         "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}],
         "filter": {"op": "exists", "field": {"token": "tree"}},
