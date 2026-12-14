@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Herdr agent-tree plugin: pure tree model + thin docked UI (stdlib only)."""
 
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import select
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tty
 import unicodedata
@@ -617,6 +620,44 @@ def _state_path():
     return Path(state_dir) / "state.json"
 
 
+_lock_local = threading.local()
+
+
+@contextlib.contextmanager
+def _serialized():
+    """Exclusive flock on state.lock for --ensure/--toggle/--startup only.
+    Re-entrant per thread (_startup->_ensure); acquisition failure runs unlocked.
+    flock releases on process death, so no stale-lock cleanup is needed."""
+    if getattr(_lock_local, "depth", 0) > 0:
+        _lock_local.depth += 1
+        try:
+            yield
+        finally:
+            _lock_local.depth -= 1
+        return
+    fd = None
+    try:
+        parent = _state_path().parent
+        parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(parent / "state.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        yield
+        return
+    _lock_local.depth = 1
+    try:
+        yield
+    finally:
+        _lock_local.depth = 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
 def _load_state():
     state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
     try:
@@ -891,9 +932,12 @@ def _dock_tree_left(opened, target, target_width, focused=None):
     (here exactly the pre-split target slot, target_width), direction left
     shrinks a leftmost pane / right grows it, ratio clamped to [0.1, 0.9].
     Amount is clamped to 0.4 (0.5->0.1 / 0.5->0.9) so argv never exceeds
-    the achievable delta. Focus restore uses `agent focus <pane_id>`:
+    the achievable delta. Focus restore uses `agent focus <pane_id>` first:
     `plugin pane focus` only accepts plugin panes and `pane focus` is
-    directional-only (both help-verified; see _jump J1 measurement).
+    directional-only (both help-verified; see _jump J1 measurement). If
+    `agent focus` fails (e.g. a plain pane is agent_not_found), fall back to
+    `pane focus --direction right --pane <opened>`: after the swap the tree
+    sits in the leftmost slot, so the original pane is to its right.
     """
     if not (_safe_pane_id(opened) and _safe_pane_id(target)) or opened == target:
         return
@@ -909,7 +953,9 @@ def _dock_tree_left(opened, target, target_width, focused=None):
             _run(["pane", "resize", "--pane", opened, "--direction", direction,
                   "--amount", f"{amount:.4f}"])
     if _safe_pane_id(focused) and focused != opened:
-        _run(["agent", "focus", focused])
+        proc = _run(["agent", "focus", focused])
+        if proc is None or proc.returncode != 0:
+            _run(["pane", "focus", "--direction", "right", "--pane", opened])
 
 
 def _open_tree(snapshot, workspace_id, tab_id):
@@ -1032,6 +1078,11 @@ def _close_panes(state, pane_ids):
 
 
 def _ensure(wait=False):
+    with _serialized():
+        return _ensure_locked(wait)
+
+
+def _ensure_locked(wait=False):
     state = _load_state()
     initial = copy.deepcopy(state)
     snapshot = _snapshot()
@@ -1084,6 +1135,11 @@ def _ensure(wait=False):
 
 
 def _startup():
+    with _serialized():
+        return _startup_locked()
+
+
+def _startup_locked():
     snapshot = _snapshot()
     if snapshot is None:
         return 0
@@ -1102,6 +1158,11 @@ def _startup():
 
 
 def _toggle():
+    with _serialized():
+        return _toggle_locked()
+
+
+def _toggle_locked():
     snapshot = _snapshot()
     if snapshot is None:
         return 0
