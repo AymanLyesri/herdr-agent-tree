@@ -31,6 +31,7 @@ REGISTRY_PATH = str(Path.home() / ".local" / "state" / "angel" / "tasks.json")
 HEARTBEAT_SECONDS = 8.0
 HEARTBEAT_TTL_MS = 20000
 MIN_TAB_WIDTH = 84
+TREE_TARGET_WIDTH = 29  # columns; probe-measured resize target (see _dock_tree_left)
 
 
 @dataclass
@@ -158,7 +159,7 @@ def _angel_ws(row):
     if row.get("interactive_ready") is True:
         return None
     sess = row.get("agent_session")
-    if row.get("agent") == "opencode" or (isinstance(sess, dict) and sess.get("agent") == "opencode"):
+    if row.get("agent") in ("opencode", "pi") or (isinstance(sess, dict) and sess.get("agent") in ("opencode", "pi")):
         return prefix
     return None
 
@@ -309,7 +310,7 @@ def build_tree(registry, agents):
                 status = "unknown"
         roots.append(Node(id=f"angel:{ws}", kind="root", label=f"Angel {_strip_controls(ws)}",
                           pane_id=row.get("pane_id"), status=status, role="other", depth=0,
-                          branch_id=f"angel:{ws}", jumpable=False,
+                          branch_id=f"angel:{ws}", jumpable=bool(row.get("pane_id")),
                           live_children=sum(1 for leaf in desc if leaf.pane_id is not None),
                           total_children=len(desc), children=ws_branches))
     if not angel_rows or orphan_exists or unassigned_branch is not None:
@@ -349,6 +350,15 @@ def toggle_fold(folded, branch_id):
     if known:
         result.discard(branch_id) if branch_id in result else result.add(branch_id)
     return frozenset(result)
+
+
+def _activation_action(row, intent):
+    # intent: "enter" | "space" | "click"; jumpable roots jump on enter/click, fold on space.
+    if row.kind in ("root", "branch"):
+        if row.kind == "root" and row.jumpable and intent in ("enter", "click"):
+            return "jump"
+        return "fold"
+    return "jump" if row.jumpable else "noop"
 
 
 def move_selection(rows, sel, delta):
@@ -865,12 +875,68 @@ def parse_pane_id(stdout):
     return found[0] if found else None
 
 
+def _dock_tree_left(opened, target, target_width, focused=None):
+    """Best-effort: swap the freshly opened tree into the far-left slot, then
+    resize it to TREE_TARGET_WIDTH columns, then restore focus to `focused`
+    (swap focuses the source despite the open's --no-focus). Never raises /
+    never closes the tree: on swap failure it stays a functional right
+    split (resize skipped, its left-direction semantics there are
+    unmeasured) and focus is left alone.
+
+    Probe-measured on herdr 0.9.5 (scratch tab): `pane swap --source-pane
+    <opened> --target-pane <leftmost>` exchanges the two panes' slots (sizes
+    stay with the slot, pane_ids travel, source takes focus); the default
+    split halves the target, so post-swap the tree is target_width/2 wide;
+    `pane resize --amount` is a fraction of the parent split container
+    (here exactly the pre-split target slot, target_width), direction left
+    shrinks a leftmost pane / right grows it, ratio clamped to [0.1, 0.9].
+    Amount is clamped to 0.4 (0.5->0.1 / 0.5->0.9) so argv never exceeds
+    the achievable delta. Focus restore uses `agent focus <pane_id>`:
+    `plugin pane focus` only accepts plugin panes and `pane focus` is
+    directional-only (both help-verified; see _jump J1 measurement).
+    """
+    if not (_safe_pane_id(opened) and _safe_pane_id(target)) or opened == target:
+        return
+    proc = _run(["pane", "swap", "--source-pane", opened, "--target-pane", target])
+    if proc is None or proc.returncode != 0:
+        return
+    if isinstance(target_width, (int, float)) and not isinstance(target_width, bool) \
+            and target_width > 0:
+        current = target_width / 2
+        if current != TREE_TARGET_WIDTH:
+            direction = "left" if current > TREE_TARGET_WIDTH else "right"
+            amount = min(abs(current - TREE_TARGET_WIDTH) / target_width, 0.4)
+            _run(["pane", "resize", "--pane", opened, "--direction", direction,
+                  "--amount", f"{amount:.4f}"])
+    if _safe_pane_id(focused) and focused != opened:
+        _run(["agent", "focus", focused])
+
+
 def _open_tree(snapshot, workspace_id, tab_id):
     """Open a tree pane; return its pane_id, or None (failed / unparseable)."""
     target = _leftmost_pane(snapshot, tab_id)
+    # Pre-split width of the target slot: the resize container after docking.
+    # Pre-open focused pane for this tab (swap steals focus): layout focused
+    # flag, else snapshot focused_pane_id when it belongs to this tab, else
+    # the target/leftmost pane.
+    layout_panes = (_layout_for_tab(snapshot, tab_id) or {}).get("panes") or []
+    focused = next((p.get("pane_id") for p in layout_panes
+                    if isinstance(p, dict) and p.get("focused")), None)
+    if not _safe_pane_id(focused):
+        cand = snapshot.get("focused_pane_id")
+        in_tab = {p.get("pane_id") for p in layout_panes if isinstance(p, dict)} or \
+            {p.get("pane_id") for p in snapshot.get("panes") or []
+             if isinstance(p, dict) and p.get("tab_id") == tab_id}
+        focused = cand if _safe_pane_id(cand) and cand in in_tab else target
+    target_width = None
+    for pane in layout_panes:
+        if isinstance(pane, dict) and pane.get("pane_id") == target:
+            target_width = (pane.get("rect") or {}).get("width")
+            break
     # M2 measured: --width/--height are popup-only; a split open rejects them
-    # ("width and height are only supported when placement is popup"), so
-    # split width is Herdr's default (50% at measure time).
+    # ("width and height are only supported when placement is popup"), so a
+    # split opens at Herdr's default (50% of the target slot); _dock_tree_left
+    # then swaps it to the far-left slot and resizes it (probe-measured).
     args = ["plugin", "pane", "open", "--plugin", "agenttree", "--entrypoint", "tree",
             "--placement", "split", "--direction", "right", "--no-focus"]
     if _safe_pane_id(target):
@@ -884,6 +950,7 @@ def _open_tree(snapshot, workspace_id, tab_id):
         return None
     opened = parse_pane_id(proc.stdout)
     if opened is not None:
+        _dock_tree_left(opened, target, target_width, focused)
         return opened
     # Fallback: before/after snapshot id-diff. Exactly one new pane id is
     # unambiguous; anything else closes/registers nothing this invocation.
@@ -893,7 +960,10 @@ def _open_tree(snapshot, workspace_id, tab_id):
     new_ids = [p.get("pane_id") for p in rescan.get("panes") or []
                if isinstance(p, dict) and _safe_pane_id(p.get("pane_id"))
                and p.get("pane_id") not in before]
-    return new_ids[0] if len(new_ids) == 1 else None
+    if len(new_ids) != 1:
+        return None
+    _dock_tree_left(new_ids[0], target, target_width, focused)
+    return new_ids[0]
 
 
 def _tab_openable(snapshot, tab_id):
@@ -1136,17 +1206,15 @@ def _ui():
             current["tree_panes"][own_pane] = {"tab_id": known_tab, "ts": time.time()}
             _persist(current, initial)
 
-    def activate(row):
+    def activate(row, intent="click"):
         nonlocal folded
-        if row.kind == "root":
-            folded = toggle_fold(folded, row.branch_id)
-        elif row.kind == "branch":
-            folded = toggle_fold(folded, row.branch_id)
-        elif row.jumpable:
+        action = _activation_action(row, intent)
+        if action == "jump":
             _jump(row.pane_id)
             return
-        else:
+        if action != "fold":
             return
+        folded = toggle_fold(folded, row.branch_id)
         current = _load_state()
         initial = copy.deepcopy(current)
         current["folded"] = sorted(folded)
@@ -1258,7 +1326,7 @@ def _ui():
                             selected = move_selection(rows, selected, -1); changed = True
                         elif value in ("enter", "space") and rows:
                             old_id = rows[selected].id
-                            activate(rows[selected]); changed = True
+                            activate(rows[selected], value); changed = True
                             if last_roots[0]:
                                 rows = visible_rows(last_roots[0], folded)
                                 selected = preserve_selection(old_id, rows, selected)
@@ -1278,7 +1346,7 @@ def _ui():
                                 if abs_idx < len(rows):
                                     selected = abs_idx
                                     old_id = rows[selected].id
-                                    activate(rows[selected]); changed = True
+                                    activate(rows[selected], "click"); changed = True
                                     if last_roots[0]:
                                         rows = visible_rows(last_roots[0], folded)
                                         selected = preserve_selection(old_id, rows, selected)

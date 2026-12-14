@@ -22,10 +22,10 @@ def agent(name=None, pane="w1:p1", status="working", title=""):
     return row
 
 
-def angel(ws="w6", pane=None, status="working", title="OC | Angel"):
+def angel(ws="w6", pane=None, status="working", title="OC | Angel", kind="opencode"):
     return {"pane_id": pane or f"{ws}:p1", "agent_status": status, "workspace_id": ws,
             "tab_id": f"{ws}:t1", "terminal_title": title,
-            "terminal_title_stripped": title, "agent": "opencode"}
+            "terminal_title_stripped": title, "agent": kind}
 
 
 def record(stage, agents):
@@ -103,7 +103,7 @@ class ModelTests(unittest.TestCase):
                     self.assertEqual(r.kind, "root")
                     self.assertEqual(r.label, f"Angel {r.id.split(':', 1)[1]}")
                     self.assertEqual(r.pane_id, f"{r.id.split(':', 1)[1]}:p1")
-                    self.assertFalse(r.jumpable)
+                    self.assertTrue(r.jumpable)
                 for row in rows[:unnamed]:
                     self.assertNotIn(row["pane_id"], [l.pane_id for l in leaves(roots)])
         # unnamed rows without opencode evidence (agent() sets no "agent" key) stay Unassigned
@@ -700,6 +700,86 @@ class FixRoundTests(unittest.TestCase):
                               {"pane_id": "w1:pB"}]}):
             self.assertIsNone(at._open_tree(snap, "w1", "w1:t1"))
 
+    def test_61_open_tree_docks_left_swap_then_resize(self):
+        # Probe-measured (herdr 0.9.5): swap exchanges slots; resize amount is
+        # a fraction of the pre-split target slot (172 here, halved to 86 by
+        # the default split), so 29 cols needs left (86-29)/172 = 0.3314.
+        snap = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}],
+                "focused_pane_id": "w1:p1",
+                "layouts": [{"tab_id": "w1:t1", "area": {"width": 172, "height": 49},
+                             "panes": [{"pane_id": "w1:p1",
+                                        "rect": {"x": 0, "y": 0, "width": 172, "height": 49}}]}]}
+        ok = SimpleNamespace(returncode=0, stdout='{"pane_id":"w1:pNew"}', stderr="")
+        bad = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+        open_argv = ["plugin", "pane", "open", "--plugin", "agenttree", "--entrypoint", "tree",
+                     "--placement", "split", "--direction", "right", "--no-focus",
+                     "--target-pane", "w1:p1"]
+        swap_argv = ["pane", "swap", "--source-pane", "w1:pNew", "--target-pane", "w1:p1"]
+        resize_argv = ["pane", "resize", "--pane", "w1:pNew", "--direction", "left",
+                       "--amount", "0.3314"]
+        focus_argv = ["agent", "focus", "w1:p1"]
+        with mock.patch.object(at, "_run", return_value=ok) as run:
+            self.assertEqual(at._open_tree(snap, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, resize_argv, focus_argv])
+        # Swap failure: right-split tree still returned, no resize/focus restore.
+        with mock.patch.object(at, "_run", side_effect=[ok, bad]) as run:
+            self.assertEqual(at._open_tree(snap, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list], [open_argv, swap_argv])
+        # Resize failure: focus still restored after the failed resize.
+        with mock.patch.object(at, "_run", side_effect=[ok, ok, bad, ok]) as run:
+            self.assertEqual(at._open_tree(snap, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, resize_argv, focus_argv])
+        # Open failure / ambiguous fallback id: no swap/resize at all.
+        with mock.patch.object(at, "_run", return_value=bad) as run:
+            self.assertIsNone(at._open_tree(snap, "w1", "w1:t1"))
+            self.assertEqual([c.args[0] for c in run.call_args_list], [open_argv])
+        unparseable = SimpleNamespace(returncode=0, stdout="not json", stderr="")
+        two_new = {"panes": [{"pane_id": "w1:p1"}, {"pane_id": "w1:pA"}, {"pane_id": "w1:pB"}]}
+        with mock.patch.object(at, "_run", return_value=unparseable) as run, \
+                mock.patch.object(at, "_snapshot", return_value=two_new):
+            self.assertIsNone(at._open_tree(snap, "w1", "w1:t1"))
+            self.assertEqual([c.args[0] for c in run.call_args_list], [open_argv])
+        # Unparseable but exactly one new id: that pane is docked too.
+        one_new = {"panes": [{"pane_id": "w1:p1"}, {"pane_id": "w1:pNew"}]}
+        with mock.patch.object(at, "_run", return_value=unparseable) as run, \
+                mock.patch.object(at, "_snapshot", return_value=one_new):
+            self.assertEqual(at._open_tree(snap, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, resize_argv, focus_argv])
+        # Narrower slot (W=40, halved to 20 < 29): resize right by 9/40.
+        narrow = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}],
+                  "focused_pane_id": "w1:p1",
+                  "layouts": [{"tab_id": "w1:t1", "area": {"width": 40, "height": 49},
+                               "panes": [{"pane_id": "w1:p1",
+                                          "rect": {"x": 0, "y": 0, "width": 40, "height": 49}}]}]}
+        narrow_resize = ["pane", "resize", "--pane", "w1:pNew", "--direction", "right",
+                         "--amount", "0.2250"]
+        with mock.patch.object(at, "_run", return_value=ok) as run:
+            self.assertEqual(at._open_tree(narrow, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, narrow_resize, focus_argv])
+        # Wide slot (W=400): desired 0.4275 exceeds the 0.5->0.1 clamp, emit 0.4000.
+        wide = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}],
+                "focused_pane_id": "w1:p1",
+                "layouts": [{"tab_id": "w1:t1", "area": {"width": 400, "height": 49},
+                             "panes": [{"pane_id": "w1:p1",
+                                        "rect": {"x": 0, "y": 0, "width": 400, "height": 49}}]}]}
+        wide_resize = ["pane", "resize", "--pane", "w1:pNew", "--direction", "left",
+                       "--amount", "0.4000"]
+        with mock.patch.object(at, "_run", return_value=ok) as run:
+            self.assertEqual(at._open_tree(wide, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, wide_resize, focus_argv])
+        # Layouts absent: target from panes, no resize, focus still restored.
+        no_layout = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}],
+                     "focused_pane_id": "w1:p1"}
+        with mock.patch.object(at, "_run", return_value=ok) as run:
+            self.assertEqual(at._open_tree(no_layout, "w1", "w1:t1"), "w1:pNew")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [open_argv, swap_argv, focus_argv])
+
     def test_33_trees_in_tab_skips_unhashable_pane_ids(self):
         now = at.time.time()
         snapshot = {"panes": [
@@ -967,7 +1047,7 @@ class MultiAngelTests(unittest.TestCase):
         # no descendants, so they take their Angel row status (idle/done).
         self.assertEqual([r.status for r in roots],
                          ["working", "working", "idle", "done"])
-        self.assertTrue(all(not r.jumpable for r in roots))
+        self.assertTrue(all(r.jumpable for r in roots))
         slug_sets = [{b.id for b in r.children} for r in roots]
         self.assertEqual(slug_sets, [{"slug:parity2"}, {"slug:agenttree"}, set(), set()])
         self.assertNotIn("angel", [r.id for r in roots])
@@ -1175,6 +1255,40 @@ class MultiAngelTests(unittest.TestCase):
         self.assertEqual(ids, ["angel:w7", "slug:fam7", "leaf:w7:p2", "angel"])
         self.assertNotIn("slug:fam6", ids)
         self.assertNotIn("leaf:w6:p2", ids)
+
+    def test_59_pi_angel_detection_both_forms(self):
+        session_pi = {"pane_id": "w9:p1", "tab_id": "w9:t1",
+                      "workspace_id": "w9", "agent_status": "idle",
+                      "agent_session": {"agent": "pi"}}
+        roots = at.build_tree({}, [angel("w6", kind="pi"), session_pi,
+                                   angel("w8", kind="claude")])
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w9", "angel"])
+        self.assertEqual([r.pane_id for r in roots], ["w6:p1", "w9:p1", None])
+        self.assertEqual([r.jumpable for r in roots], [True, True, False])
+        # non-opencode/pi kind is not an Angel: its pane stays a leaf
+        self.assertIn("w8:p1", [l.pane_id for l in leaves(roots)])
+
+    def test_60_root_activation_enter_jumps_space_folds(self):
+        roots = at.build_tree(REG, [angel("w6", kind="pi"),
+                                    agent("foreman-parity2", "w6:p94", "idle")])
+        real = roots[0]
+        self.assertEqual((real.pane_id, real.jumpable), ("w6:p1", True))
+        self.assertEqual(at._activation_action(real, "enter"), "jump")
+        self.assertEqual(at._activation_action(real, "click"), "jump")
+        self.assertEqual(at._activation_action(real, "space"), "fold")
+        branch = real.children[0]
+        for intent in ("enter", "space", "click"):
+            self.assertEqual(at._activation_action(branch, intent), "fold", intent)
+        fallback = at.build_tree(REG, [agent("foreman-parity2", "w6:p94", "idle")])[0]
+        self.assertEqual((fallback.pane_id, fallback.jumpable), (None, False))
+        for intent in ("enter", "space", "click"):
+            self.assertEqual(at._activation_action(fallback, intent), "fold", intent)
+        leaf = [l for l in leaves(at.build_tree(REG, [agent("foreman-parity2", "w6:p94", "idle")])) if l.pane_id][0]
+        self.assertEqual(at._activation_action(leaf, "enter"), "jump")
+        self.assertEqual(at._activation_action(leaf, "space"), "jump")
+        dead = at.Node(id="dead", kind="leaf", label="dead", pane_id=None, jumpable=False)
+        for intent in ("enter", "space", "click"):
+            self.assertEqual(at._activation_action(dead, intent), "noop", intent)
 
     def test_58_root_label_strips_controls_from_ws(self):
         roots = at.build_tree({}, [angel("w6\x1b\x07")])

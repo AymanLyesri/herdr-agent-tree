@@ -22,9 +22,9 @@ Re-run `herdr plugin link /absolute/path/to/agenttree` after editing
 | Mode | Invoked by | Behaviour |
 |---|---|---|
 | `--ui` | docked pane (`[[panes]]` entrypoint `tree`) | raw-terminal tree UI; registers itself + heartbeat in state; never self-closes when it is the tab's only pane |
-| `--ensure` | `tab.created`, `tab.focused`, `workspace.focused`, `workspace.created` events | dock one tree in the target tab unless opted out / tab too narrow / zoomed |
-| `--toggle` | `agenttree.toggle` action | close + opt-out if a fresh tree is present, else clear opt-out and open; shares `--ensure`'s layout/zoom/min-width gate, and returns 0 without opening, closing, or changing opt-out when the gate fails |
-| `--startup` | `[[startup]]` | prune registry entries to live panes first, close corroborated stale trees in every tab, then ensure the focused tab (waiting briefly for its layout) |
+| `--ensure` | `tab.created`, `tab.focused`, `workspace.focused`, `workspace.created` events | dock one tree as the target tab's left dock (~29 columns, clamp-bounded; see below) unless opted out / tab too narrow / zoomed |
+| `--toggle` | `agenttree.toggle` action | close + opt-out if a fresh tree is present, else clear opt-out and open as the left dock; shares `--ensure`'s layout/zoom/min-width gate, and returns 0 without opening, closing, or changing opt-out when the gate fails |
+| `--startup` | `[[startup]]` | prune registry entries to live panes first, close corroborated stale trees in every tab, then ensure the focused tab (waiting briefly for its layout, left dock as above) |
 
 Pane-closing safety: a pane is closed only when a registry entry exists, is
 expired/invalid, and the pane's title/terminal_title/label still says
@@ -36,15 +36,23 @@ confirmed, or a fresh snapshot shows the pane gone.
 
 State lives in `$HERDR_PLUGIN_STATE_DIR/state.json`:
 `{"folded": [...], "opt_out_tabs": [...], "tree_panes": {pane_id: {"tab_id": ..., "ts": ...}}}`.
-No config file, no side setting: the tree always docks as a right split of the
-target tab's leftmost pane.
+No config file, no side setting: the tree always docks at the far left of its
+tab. It opens as a right split of the target tab's leftmost pane (Herdr split
+placement only offers `right|down`), then the freshly opened pane is swapped
+with that leftmost pane into the far-left slot and resized to ~29 columns
+(subject to Herdr's [0.1, 0.9] split-ratio clamp; see Measured below), and
+focus is restored to the pre-open focused pane (swap alone would focus the
+tree). If the swap fails the tree stays open as that right split; if only
+the resize fails it stays in the far-left slot at the split width.
 
 ## Keys / mouse
 
 - `j` / `↓` and `k` / `↑`: move selection (clamped, no wrap)
 - `Enter` / `Space` / click: jump on a live leaf, fold/unfold a branch;
-  on a root (`Angel <ws>` or the fallback `Angel`) fold/unfold that root
-  only; dead leaves are no-ops
+  on a real `Angel <ws>` root `Enter`/click jumps to the Angel pane
+  (`<ws>:p1` or `<ws>:t1`, i.e. `row.pane_id`) and `Space`
+  folds/unfolds it; on the fallback `Angel` root `Enter`/`Space`/click
+  fold/unfold it only; dead leaves are no-ops
 - mouse wheel or wheel button: move selection
 - `q`: close this tree and keep its tab tree-free (opt-out persisted only when
   a fresh snapshot positively matches this pane to a tab; otherwise exits
@@ -55,7 +63,7 @@ target tab's leftmost pane.
 ## Tree model
 
 - Roots are the real Angel panes: each workspace with an Angel (an unnamed
-  opencode pane at `<ws>:p1` / `<ws>:t1`) gets a non-jumpable `Angel <ws>`
+  opencode or pi pane at `<ws>:p1` / `<ws>:t1`) gets a jumpable `Angel <ws>`
   root, and families nest under their own workspace's Angel. A synthesised
   legacy fallback `Angel` root appears only for zero-Angel trees and for
   orphans/strays (families joined to no Angel workspace, plus `Unassigned`
@@ -117,9 +125,11 @@ worker's own pane after each probe.
 Other measured usage (verbatim bare-CLI listings):
 
 ```text
-herdr plugin pane open --plugin ID --entrypoint ID [--placement overlay|popup|split|tab|zoomed] [--width SIZE] [--height SIZE] [--workspace ID] [--target-pane PANE] [--direction right|down] [--cwd PATH] [--env KEY=VALUE] [--focus|--no-focus]
+herdr plugin pane open --plugin ID --entrypoint ID [--placement overlay|split|tab|zoomed] [--workspace ID] [--target-pane PANE] [--direction right|down] [--cwd PATH] [--env KEY=VALUE] [--focus|--no-focus]
 herdr plugin pane focus <pane_id>
 herdr plugin pane close <pane_id>
+herdr pane swap [--direction left|right|up|down] [--pane ID|--current] [--source-pane ID] [--target-pane ID]
+herdr pane resize --direction left|right|up|down [--amount FLOAT] [--pane ID|--current]
 
 herdr tab create [--workspace <workspace_id>] [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]
 herdr tab focus <tab_id>
@@ -132,9 +142,32 @@ herdr pane send-text <pane_id> <text>
 
 `--width` semantics (M2, measured live): `herdr plugin pane open ... --width 32`
 with `--placement split` fails —
-`{"error":{"code":"invalid_params","message":"width and height are only supported when placement is popup"}}` (exit 1).
-Omitting `--width` opens a 50% split (86 of 172 columns at measure time), so
-the tree passes no width for split placement.
+`{"error":{"code":"invalid_params","message":"width and height are only supported when placement is popup"}}` (exit 1),
+and fresh `plugin pane open --help` (herdr 0.9.5) lists no `--width`/`--height`
+at all. A split open instead halves the target slot (86 of 172 columns at
+measure time).
+
+Left-dock swap/resize (measured live on a scratch tab, herdr 0.9.5):
+`herdr pane swap --source-pane <opened> --target-pane <leftmost>` exchanges
+the two panes' slots (sizes stay with the slot, pane_ids travel) and focuses
+the source pane, despite the open's `--no-focus`. So after a successful swap
+(and the resize attempt, success or failure/skipped) the pre-open focused
+pane for the tab is refocused with `herdr agent focus <pane_id>` —
+`plugin pane focus` only accepts plugin panes and `pane focus` is
+-directional only, while `agent focus` targets regular panes; no refocus
+runs when open/swap fails or the focused pane is the opened tree. `pane resize --amount` is a
+fraction of the parent split container, not columns: on a 172-column
+container, `0.05` moved the boundary ~9 columns and `0.02` ~3–4, with the
+split ratio clamped to [0.1, 0.9]. The tree therefore resizes by
+`|target_width/2 - 29| / target_width`, clamped to at most `0.4` (the
+achievable 0.5→0.1 / 0.5→0.9 delta), (direction `left` when the halved
+slot is wider than 29 columns, else `right`), where `target_width` is the
+leftmost pane's pre-split `rect.width` from the layout snapshot, landing at
+~29 columns only within the clamp: for `target_width` > ~290 the 0.1 ratio
+floor leaves it wider than 29 (e.g. W=344 → ~34 columns), and for
+`target_width` < ~32 the 0.9 ratio ceiling leaves it below 29. Both steps are best-effort and only run on the freshly opened
+pane; a swap failure leaves the right-split tree open and functional, a
+resize failure leaves the swapped far-left tree at the split width.
 
 Event/action context (M3, measured from `herdr plugin action invoke agenttree.toggle`):
 the invocation context carries `correlation_id`, `focused_pane_cwd`,
@@ -170,6 +203,6 @@ python3 -B -m unittest discover -s tests
 
 ## Not built (deliberately)
 
-Real Angel jump, side configuration, colours/config file, toggle-all action,
+Colours/config file, toggle-all action,
 event subscription, git rows, pane rename/create/colour, spawn/dispatch or any
 registry write, upstream code copy, state locking, tab-close from `--ui`.
