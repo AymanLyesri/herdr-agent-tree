@@ -1,8 +1,11 @@
 import contextlib
+import fcntl
 import io
 import json
+import os
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -779,6 +782,137 @@ class FixRoundTests(unittest.TestCase):
             self.assertEqual(at._open_tree(no_layout, "w1", "w1:t1"), "w1:pNew")
             self.assertEqual([c.args[0] for c in run.call_args_list],
                              [open_argv, swap_argv, focus_argv])
+
+    def test_62_dock_focus_fallback_to_pane_focus_right(self):
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        bad = SimpleNamespace(returncode=1, stdout="", stderr="agent_not_found")
+        swap = ["pane", "swap", "--source-pane", "w1:pNew", "--target-pane", "w1:p1"]
+        fallback = ["pane", "focus", "--direction", "right", "--pane", "w1:pNew"]
+        # agent focus rc=1 (plain pane): directional fallback from the tree.
+        with mock.patch.object(at, "_run", side_effect=[ok, bad, ok]) as run:
+            at._dock_tree_left("w1:pNew", "w1:p1", None, "w1:p1")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [swap, ["agent", "focus", "w1:p1"], fallback])
+        # agent focus proc is None: same fallback.
+        with mock.patch.object(at, "_run", side_effect=[ok, None, ok]) as run:
+            at._dock_tree_left("w1:pNew", "w1:p1", None, "w1:p1")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [swap, ["agent", "focus", "w1:p1"], fallback])
+        # agent focus rc=0: no pane-focus call (success argv unchanged).
+        with mock.patch.object(at, "_run", side_effect=[ok, ok]) as run:
+            at._dock_tree_left("w1:pNew", "w1:p1", None, "w1:p1")
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             [swap, ["agent", "focus", "w1:p1"]])
+
+    def test_63_ensure_blocks_on_external_lock_then_proceeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entered = threading.Event()
+            result = []
+            fd = os.open(str(Path(tmp) / "state.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            thread = threading.Thread(
+                target=lambda: result.append(at._ensure()), daemon=True)
+
+            def fake_load():
+                entered.set()
+                return {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+
+            try:
+                with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}), \
+                        mock.patch.object(at, "_load_state", side_effect=fake_load), \
+                        mock.patch.object(at, "_snapshot", return_value=None):
+                    thread.start()
+                    # Mutating section (first state load) must not be reached
+                    # while the external flock is held.
+                    self.assertFalse(entered.wait(0.3))
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    fd = None
+                    self.assertTrue(entered.wait(2))
+                    thread.join(2)
+            finally:
+                if fd is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [0])
+
+    def test_64_startup_ensure_reentrant_no_self_deadlock(self):
+        # _startup holds the lock and calls _ensure; the nested acquire must
+        # be a no-op in the same thread, not a second blocking flock.
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = {"panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1"}],
+                    "layouts": [{"tab_id": "w1:t1", "area": {"width": 172, "height": 49},
+                                 "panes": [{"pane_id": "w1:p1", "rect": {"width": 172}}]}]}
+            state = {"folded": [], "opt_out_tabs": [], "tree_panes": {}}
+            result = []
+            thread = threading.Thread(
+                target=lambda: result.append(at._startup()), daemon=True)
+            with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}), \
+                    mock.patch.object(at, "_snapshot", return_value=snap), \
+                    mock.patch.object(at, "_load_state", return_value=state), \
+                    mock.patch.object(at, "_derive", return_value=("w1", "w1:t1")), \
+                    mock.patch.object(at, "_tab_openable", return_value=False), \
+                    mock.patch.object(at, "_persist", return_value={}):
+                thread.start()
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [0])
+
+    def test_65_lock_open_failure_falls_back_unlocked(self):
+        # Real temp state dir + real _load_state; only state.lock open fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "state.json").write_text(json.dumps(
+                {"folded": ["w1:t1"], "opt_out_tabs": [], "tree_panes": {}}))
+            real_open = os.open
+
+            def selective_open(path, flags, mode=0o777, **kw):
+                if str(path).endswith("state.lock"):
+                    raise OSError("lock unopenable")
+                return real_open(path, flags, mode, **kw)
+
+            with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}), \
+                    mock.patch.object(at.os, "open", side_effect=selective_open), \
+                    mock.patch.object(at, "_load_state", wraps=at._load_state) as load, \
+                    mock.patch.object(at, "_snapshot", return_value=None):
+                self.assertEqual(at._ensure(), 0)
+            load.assert_called_once()
+
+    def test_66_toggle_and_startup_block_on_external_lock(self):
+        # Mirrors test_63 for _toggle/_startup: first snapshot read must not
+        # happen until the external flock is released (deleting either
+        # wrapper fails its subTest).
+        for name in ("_toggle", "_startup"):
+            with self.subTest(entry=name), tempfile.TemporaryDirectory() as tmp:
+                entered = threading.Event()
+                result = []
+                fd = os.open(str(Path(tmp) / "state.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                thread = threading.Thread(
+                    target=lambda: result.append(getattr(at, name)()), daemon=True)
+
+                def fake_snapshot():
+                    entered.set()
+                    return None
+
+                try:
+                    with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}), \
+                            mock.patch.object(at, "_snapshot", side_effect=fake_snapshot):
+                        thread.start()
+                        self.assertFalse(entered.wait(0.3))
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(fd)
+                        fd = None
+                        self.assertTrue(entered.wait(2))
+                        thread.join(2)
+                finally:
+                    if fd is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(fd)
+                    thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(result, [0])
 
     def test_33_trees_in_tab_skips_unhashable_pane_ids(self):
         now = at.time.time()

@@ -42,8 +42,10 @@ placement only offers `right|down`), then the freshly opened pane is swapped
 with that leftmost pane into the far-left slot and resized to ~29 columns
 (subject to Herdr's [0.1, 0.9] split-ratio clamp; see Measured below), and
 focus is restored to the pre-open focused pane (swap alone would focus the
-tree). If the swap fails the tree stays open as that right split; if only
-the resize fails it stays in the far-left slot at the split width.
+tree): `agent focus` first, and if that fails a directional `pane focus
+--direction right` from the tree (below). If the swap fails the tree stays
+open as that right split; if only the resize fails it stays in the far-left
+slot at the split width.
 
 ## Keys / mouse
 
@@ -92,7 +94,14 @@ the resize fails it stays in the far-left slot at the split width.
   exactly equals `Agent Tree` after control-stripping is likewise dropped.
 - State saves are atomic (temp file + rename) and `--ensure`/`--toggle`/
   `--startup` reload-merge before saving, so a concurrent heartbeat cannot
-  clobber opt-outs/folds or resurrect a pane this invocation closed.
+  clobber opt-outs/folds or resurrect a pane this invocation closed. Those
+  three entry points also serialize their mutating work with an flock on
+  `state.lock` beside `state.json` (snapshot/state are read only after the
+  lock is held; `_startup` reuses its lock for its inner `_ensure`). The
+  long-running `--ui` loop is deliberately not locked — its short persists
+  rely on the reload-merge above. If the lock cannot be acquired the
+  entry point runs unlocked instead of failing; `flock` is released by the
+  OS when a process dies, so there is no stale lock to clean up.
 - A lone `ESC` keypress is harmless: input unwedges on the next byte, and a
   partial escape/mouse sequence retained beyond 32 bytes is discarded.
 - Rendered lines are truncated by terminal display width (wide/fullwidth
@@ -154,8 +163,13 @@ the source pane, despite the open's `--no-focus`. So after a successful swap
 (and the resize attempt, success or failure/skipped) the pre-open focused
 pane for the tab is refocused with `herdr agent focus <pane_id>` —
 `plugin pane focus` only accepts plugin panes and `pane focus` is
--directional only, while `agent focus` targets regular panes; no refocus
-runs when open/swap fails or the focused pane is the opened tree. `pane resize --amount` is a
+-directional only, while `agent focus` targets regular panes. If that
+`agent focus` fails (non-zero exit or no result — e.g. a plain pane with no
+agent), the fallback is `herdr pane focus --direction right --pane
+<opened tree>`: after the swap the tree occupies the far-left slot, so
+this best-effort rightward focus from the tree lands on the original pane
+only when it was the target/adjacent to the tree. No refocus runs when open/swap
+fails or the focused pane is the opened tree. `pane resize --amount` is a
 fraction of the parent split container, not columns: on a 172-column
 container, `0.05` moved the boundary ~9 columns and `0.02` ~3–4, with the
 split ratio clamped to [0.1, 0.9]. The tree therefore resizes by
@@ -184,8 +198,13 @@ the selection, `send-keys ... Enter` jumps to the selected leaf, an SGR mouse
 press sent as literal text selects and jumps, and `send-text ... q` closes the
 tree and persists the tab opt-out.
 
-Concurrency note: simultaneous `workspace.focused` + `tab.focused` ensures can
-each open a tree before the other's registration is visible. `--ensure` (and
+Concurrency note: `--ensure`/`--toggle`/`--startup` hold the `state.lock`
+flock for their whole mutating section, so simultaneous
+`workspace.focused` + `tab.focused` ensures no longer race inside it: the
+second waits, then re-reads snapshot/state fresh and normally finds the
+first's registered tree. The dedupe below remains as a backstop for any
+race outside that lock (including the unlocked fallback when the lock
+cannot be acquired). `--ensure` (and
 `--toggle`) parse the opened pane id from `plugin pane open` stdout, register
 and persist it immediately, then re-scan after reloading the on-disk
 registry and converge deterministically on the smallest pane_id among fresh
@@ -205,4 +224,4 @@ python3 -B -m unittest discover -s tests
 
 Colours/config file, toggle-all action,
 event subscription, git rows, pane rename/create/colour, spawn/dispatch or any
-registry write, upstream code copy, state locking, tab-close from `--ui`.
+registry write, upstream code copy, tab-close from `--ui`.
