@@ -37,7 +37,10 @@ docked layout was probed; it is history, not current behaviour).
 
 State for the legacy UI lives in `$HERDR_PLUGIN_STATE_DIR/state.json`;
 `--sync` reads the live snapshot and the read-only angel registry, plus
-(to exclude tree panes) `HERDR_PANE_ID` and that state file's `tree_panes`.
+that state file's registered `tree_panes` only (the sync process's own/
+focused pane, `HERDR_PANE_ID`, is never excluded from sidebar sync, so a
+focused agent pane still syncs). Legacy UI paths still exclude
+`HERDR_PANE_ID` plus `tree_panes`.
 
 ## Sidebar sync
 
@@ -72,6 +75,12 @@ rows = [["state_icon", "$tree"]]
    then sends the newline-delimited JSON `agent.view.set` request below
    over `$HERDR_SOCKET_PATH` (AF_UNIX): sort by the `tree_rank` token,
    keep rows where the `tree` token exists, labelled `agent-tree`.
+   The reply is read (until newline/EOF) and validated: silent success
+   only when there is no truthy `error` and `active` is true (top-level,
+   or nested `result.active`/`data.active`); on error, inactive,
+   missing-active, empty, or invalid JSON a warning
+   (`agenttree: warning: agent.view.set ...`) is logged to stderr and
+   sync still returns 0 (fail-open).
 
 ```json
 {"method": "agent.view.set", "params": {"source": "plugin:agenttree", "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}], "filter": {"op": "exists", "field": {"token": "tree"}}, "label": "agent-tree"}}

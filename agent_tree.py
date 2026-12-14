@@ -418,7 +418,12 @@ def format_footer(counts, width):
     return text
 
 
-def sidebar_assignments(registry, agents):
+def _is_agent_row(row):
+    return bool(row.get("agent") or row.get("agent_session") or row.get("name")
+                or row.get("agent_status") is not None)
+
+
+def sidebar_assignments(registry, agents, _membership_filtered=False):
     """Ordered (pane_id, tree_text, rank_text) for live agent panes only.
 
     `agents` is a live row list (see build_tree) or a snapshot dict.
@@ -432,7 +437,10 @@ def sidebar_assignments(registry, agents):
     control-stripped and capped at 80 chars.
     """
     if isinstance(agents, dict):
-        agents = _live_rows(agents, exclude=_tree_exclude())
+        agents = _live_rows(agents, exclude=_sidebar_exclude())
+    if agents:
+        agents = [row for row in agents if isinstance(row, dict)
+                  and (_membership_filtered or _is_agent_row(row))]
     roots = build_tree(registry, agents) or []
     per_root = []
     deferred = []
@@ -904,6 +912,13 @@ def _tree_exclude(state=None):
     return ids
 
 
+def _sidebar_exclude(state=None):
+    panes = (state if state is not None else _load_state()).get("tree_panes") or {}
+    if isinstance(panes, dict):
+        return {p for p in panes if _valid_pane_id(p)}
+    return set()
+
+
 def _live_rows(snapshot, exclude=None):
     """Union of snapshot panes and agents, agent fields winning by pane_id.
 
@@ -956,23 +971,90 @@ def _apply_agent_view():
     """Best-effort agent.view.set over HERDR_SOCKET_PATH; never raises."""
     path = os.environ.get("HERDR_SOCKET_PATH")
     if not path:
-        return
+        return 0
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(2)
             sock.connect(path)
             sock.sendall((json.dumps(_agent_view_payload()) + "\n").encode())
+            data = b""
+            start = time.monotonic()
+            while b"\n" not in data:
+                remaining = 2.0 - (time.monotonic() - start)
+                if remaining <= 0:
+                    print("agenttree: warning: agent.view.set failed: timeout waiting for reply",
+                          file=sys.stderr)
+                    return 0
+                sock.settimeout(remaining)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 65536:
+                    print("agenttree: warning: agent.view.set oversized reply (>65536 bytes)",
+                          file=sys.stderr)
+                    return 0
     except Exception as exc:
         print(f"agenttree: warning: agent.view.set failed: {exc}", file=sys.stderr)
-        return
+        return 0
+    text = data.decode("utf-8", errors="replace").strip()
+    if text:
+        text = text.splitlines()[0].strip()
+    if not text:
+        print("agenttree: warning: agent.view.set empty reply (missing-active)", file=sys.stderr)
+        return 0
+    try:
+        reply = json.loads(text)
+    except Exception as exc:
+        print(f"agenttree: warning: agent.view.set invalid JSON reply: {exc}", file=sys.stderr)
+        return 0
+    if not isinstance(reply, dict):
+        print("agenttree: warning: agent.view.set missing-active: reply is not an object", file=sys.stderr)
+        return 0
+    error = reply.get("error")
+    if not error:
+        for key in ("result", "data"):
+            nested = reply.get(key)
+            if isinstance(nested, dict) and nested.get("error"):
+                error = nested["error"]
+                break
+    if error:
+        print(f"agenttree: warning: agent.view.set error: {error}", file=sys.stderr)
+        return 0
+    found = False
+    active = None
+    if "active" in reply:
+        found = True
+        active = reply["active"]
+    else:
+        for key in ("result", "data"):
+            nested = reply.get(key)
+            if isinstance(nested, dict) and "active" in nested:
+                found = True
+                active = nested["active"]
+                break
+    if active is True:
+        return 0
+    if found:
+        print(f"agenttree: warning: agent.view.set inactive (active={active!r})", file=sys.stderr)
+    else:
+        print("agenttree: warning: agent.view.set missing-active: no active=true in reply", file=sys.stderr)
+    return 0
 
 
 def _sync():
     snapshot = _snapshot()
     if snapshot:
-        rows = _live_rows(snapshot, exclude=_tree_exclude())
+        rows = _live_rows(snapshot, exclude=_sidebar_exclude())
+        snap_agents = snapshot.get("agents") if isinstance(snapshot, dict) else None
+        membership_filtered = False
+        if isinstance(snap_agents, list):
+            agent_panes = {a.get("pane_id") for a in snap_agents if isinstance(a, dict)}
+            rows = [r for r in rows if r.get("pane_id") in agent_panes]
+            membership_filtered = True
         live_panes = {r.get("pane_id") for r in rows if _valid_pane_id(r.get("pane_id"))}
-        for pane_id, tree_text, rank_text in sidebar_assignments(_registry(), rows):
+        for pane_id, tree_text, rank_text in sidebar_assignments(
+                _registry(), rows, _membership_filtered=membership_filtered):
             if not _safe_pane_id(pane_id) or pane_id not in live_panes:
                 continue
             proc = _run(["pane", "report-metadata", pane_id, "--source", "agenttree",
