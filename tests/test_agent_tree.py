@@ -431,22 +431,31 @@ class RenderManifestTests(unittest.TestCase):
         self.assertEqual(data["version"], "0.1.0")
         self.assertEqual(data["min_herdr_version"], "0.9.5")
         self.assertEqual(data["platforms"], ["linux", "macos"])
-        self.assertEqual(len(data["panes"]), 1)
-        pane = data["panes"][0]
-        self.assertEqual(pane["id"], "tree")
-        self.assertEqual(pane["title"], "Agent Tree")
-        self.assertEqual(pane["placement"], "split")
-        self.assertIsInstance(pane["command"], list)
-        self.assertEqual(pane["command"], ["python3", "agent_tree.py", "--ui"])
+        # Sidebar delta rendering: no docked pane entrypoint, no legacy
+        # dock triggers; startup/events/action all run --sync.
+        self.assertNotIn("panes", data)
+        raw = path.read_text()
+        for flag in ("--ui", "--ensure", "--toggle", "--startup"):
+            self.assertNotIn(flag, raw)
         actions = {a["id"]: a for a in data["actions"]}
-        self.assertEqual(actions["toggle"]["title"], "Toggle Agent Tree")
-        self.assertEqual(actions["toggle"]["contexts"], ["global", "tab", "workspace"])
-        self.assertEqual(actions["toggle"]["command"], ["python3", "agent_tree.py", "--toggle"])
+        self.assertEqual(set(actions), {"sync"})
+        self.assertEqual(actions["sync"]["title"], "Sync Agent Tree")
+        self.assertEqual(actions["sync"]["contexts"], ["global", "tab", "workspace"])
+        self.assertEqual(actions["sync"]["command"], ["python3", "agent_tree.py", "--sync"])
+        valid_events = {"pane.agent_status_changed", "pane.agent_detected", "pane.created",
+                        "pane.closed", "pane.exited", "pane.focused", "pane.moved",
+                        "pane.updated", "tab.created", "tab.closed", "tab.focused",
+                        "tab.renamed", "workspace.created", "workspace.closed",
+                        "workspace.focused", "workspace.renamed"}
+        self.assertTrue({e["on"] for e in data["events"]} <= valid_events)
         self.assertEqual({e["on"] for e in data["events"]},
-                         {"tab.created", "tab.focused", "workspace.focused", "workspace.created"})
+                         {"pane.agent_status_changed", "pane.agent_detected", "pane.created",
+                          "pane.closed", "pane.exited", "pane.moved", "tab.created",
+                          "tab.closed", "workspace.created", "workspace.closed"})
         for event in data["events"]:
-            self.assertEqual(event["command"], ["python3", "agent_tree.py", "--ensure"])
-        self.assertEqual(data["startup"][0]["command"], ["python3", "agent_tree.py", "--startup"])
+            self.assertEqual(event["command"], ["python3", "agent_tree.py", "--sync"])
+        self.assertEqual(data["startup"],
+                         [{"command": ["python3", "agent_tree.py", "--sync"]}])
 
     def test_18_classify_and_derive_and_mouse(self):
         panes = [
@@ -1427,6 +1436,235 @@ class MultiAngelTests(unittest.TestCase):
     def test_58_root_label_strips_controls_from_ws(self):
         roots = at.build_tree({}, [angel("w6\x1b\x07")])
         self.assertEqual([r.label for r in roots], ["Angel w6"])
+
+
+class SidebarSyncTests(unittest.TestCase):
+    def _reg(self):
+        return {
+            "alpha": record("working", {
+                "foreman-alpha": {"role": "foreman"},
+                "worker-alpha": {"role": "worker"},
+                "scout-alpha": {"role": "scout"}}),  # scout dead -> [2/3]
+            "beta": record("working", {
+                "foreman-beta": {"role": "foreman"},
+                "worker-beta": {"role": "worker"},
+                "reviewer-beta": {"role": "reviewer"}}),  # reviewer dead -> [2/3]
+        }
+
+    def _rows(self):
+        return [
+            angel("w7", kind="pi"), angel("w6", kind="opencode"),
+            agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3"),
+            agent("foreman-beta", "w7:p2"), agent("worker-beta", "w7:p3"),
+            agent("stranger-x", "w9:p9"),
+        ]
+
+    def test_67_sidebar_multi_root_lines_ranks_counts(self):
+        got = at.sidebar_assignments(self._reg(), self._rows())
+        self.assertEqual(got, [
+            ("w6:p1", "\u251c\u2500 Angel w6", "0"),
+            ("w6:p2", "\u2502 \u2514\u2500 foreman-alpha [2/3]", "1"),
+            ("w6:p3", "\u2502   \u2514\u2500 worker-alpha", "2"),
+            ("w7:p1", "\u2570\u2500 Angel w7", "3"),
+            ("w7:p2", "  \u2514\u2500 foreman-beta [2/3]", "4"),
+            ("w7:p3", "    \u2514\u2500 worker-beta", "5"),
+            ("w9:p9", "    \u2514\u2500 stranger-x", "6"),
+        ])
+        # lexical rank sort equals assignment order; dead agents nowhere
+        self.assertEqual([p for p, _, _ in sorted(got, key=lambda t: t[2])],
+                         [p for p, _, _ in got])
+        texts = [t for _, t, _ in got]
+        self.assertNotIn("scout-alpha", " ".join(texts))
+        self.assertNotIn("reviewer-beta", " ".join(texts))
+        # unassigned live agent last
+        self.assertEqual(got[-1][0], "w9:p9")
+
+    def test_68_sidebar_branch_markers_and_caps(self):
+        reg = {
+            "aaa": record("working", {"foreman-aaa": {"role": "foreman"},
+                                        "worker-aaa": {"role": "worker"}}),
+            "zzz": record("working", {"foreman-zzz": {"role": "foreman"},
+                                        "worker-zzz": {"role": "worker"},
+                                        "scout-zzz": {"role": "scout"}}),
+        }
+        rows = [angel("w6"),
+                agent("foreman-aaa", "w6:p3", "idle"), agent("worker-aaa", "w6:p4", "idle"),
+                agent("foreman-zzz", "w6:p2", "blocked"), agent("worker-zzz", "w6:p5", "blocked")]
+        got = at.sidebar_assignments(reg, rows)
+        self.assertEqual(got, [
+            ("w6:p1", "\u2570\u2500 Angel w6", "0"),
+            ("w6:p2", "  \u251c\u2500 foreman-zzz [2/3]", "1"),
+            ("w6:p5", "  \u2502 \u2514\u2500 worker-zzz", "2"),
+            ("w6:p3", "  \u2514\u2500 foreman-aaa [2/2]", "3"),
+            ("w6:p4", "    \u2514\u2500 worker-aaa", "4"),
+        ])
+        # controls stripped, 80-char cap, unsafe pane ids skipped
+        long_name = "worker-" + "x" * 100
+        reg2 = {"long": record("working", {"foreman-long": {"role": "foreman"},
+                                             long_name: {"role": "worker"}})}
+        rows2 = [agent("foreman-long", "w1:p1"), agent(long_name, "w1:p2"),
+                 agent("stranger-bad", "-bad:p1"), agent(None, "w1:p3", "idle", "Bad\x1bTitle")]
+        got2 = at.sidebar_assignments(reg2, rows2)
+        self.assertEqual([p for p, _, _ in got2], ["w1:p1", "w1:p2", "w1:p3"])
+        for _, text, _ in got2:
+            self.assertLessEqual(len(text), 80)
+            self.assertTrue(all(32 <= ord(c) != 127 for c in text), text)
+
+    def _snapshot(self):
+        rows = self._rows()
+        return {"panes": rows, "agents": rows}
+
+    def test_69_sync_metadata_argv_exact_and_skips(self):
+        expected = [["pane", "report-metadata", pane, "--source", "agenttree",
+                     "--token", f"tree={text}", "--token", f"tree_rank={rank}"]
+                    for pane, text, rank in at.sidebar_assignments(self._reg(), self._rows())]
+        with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_apply_agent_view", return_value=None) as view, \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(at._sync(), 0)
+        view.assert_called_once_with()
+        self.assertEqual([c.args[0] for c in run.call_args_list], expected)
+        for argv in expected:
+            self.assertNotIn("--ttl-ms", argv)
+        # absent / unsafe panes skipped even if an assignment names them
+        fake_assignments = [("w6:p1", "Angel w6", "0"), ("w9:pAbsent", "x", "1"),
+                            ("-bad", "y", "2"), (123, "z", "3")]
+        with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "sidebar_assignments", return_value=fake_assignments), \
+                mock.patch.object(at, "_apply_agent_view", return_value=None), \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            self.assertEqual(at._sync(), 0)
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["pane", "report-metadata", "w6:p1", "--source", "agenttree",
+                           "--token", "tree=Angel w6", "--token", "tree_rank=0"]])
+        # --sync dispatch in main
+        with mock.patch.object(at, "_sync", return_value=0) as sync:
+            self.assertEqual(at.main(["--sync"]), 0)
+        sync.assert_called_once_with()
+
+    def test_70_agent_view_payload_socket_line_and_failopen(self):
+        payload = {"method": "agent.view.set", "params": {
+            "source": "plugin:agenttree",
+            "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}],
+            "filter": {"op": "exists", "field": {"token": "tree"}},
+            "label": "agent-tree"}}
+        self.assertEqual(at._agent_view_payload(), payload)
+        sent = []
+
+        class FakeSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def settimeout(self, value):
+                self.timeout = value
+
+            def connect(self, path):
+                self.path = path
+
+            def sendall(self, data):
+                sent.append(data)
+
+        fake = FakeSock()
+        with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/tmp/fake-herdr.sock"}), \
+                mock.patch.object(at.socket, "socket", return_value=fake) as sock_cls:
+            at._apply_agent_view()
+        sock_cls.assert_called_once_with(at.socket.AF_UNIX, at.socket.SOCK_STREAM)
+        self.assertEqual(fake.path, "/tmp/fake-herdr.sock")
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].endswith(b"\n"))
+        self.assertEqual(json.loads(sent[0].decode()), payload)
+        # fail-open: unavailable socket / missing env never fails sync
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERDR_SOCKET_PATH": "/nonexistent/herdr.sock"}), \
+                mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._sync(), 0)
+            self.assertTrue(run.call_args_list)  # metadata still attempted
+        self.assertIn("agent.view.set failed", err.getvalue())
+        env = {k: v for k, v in os.environ.items() if k != "HERDR_SOCKET_PATH"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(at._apply_agent_view())
+
+    def test_71_readme_sidebar_config(self):
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+        self.assertIn('[ui.sidebar.agents]\nrows = [["state_icon", "$tree"]]', readme)
+        self.assertNotIn("rows = []", readme)
+        self.assertNotIn("--ensure` | `tab.created`", readme)
+        self.assertIn("├─", readme)
+        self.assertIn("╰─", readme)
+        self.assertNotIn("\\u251c", readme)
+        self.assertNotIn("\\u2570", readme)
+        self.assertNotIn("\\u2502", readme)
+        self.assertNotIn("\\u2514", readme)
+        self.assertNotIn("\\u2500", readme)
+
+    def test_72_sidebar_dead_foreman_anchor(self):
+        reg = {"delta": record("working", {
+            "foreman-delta": {"role": "foreman"},
+            "worker-delta": {"role": "worker"},
+            "worker-delta-2": {"role": "worker"},
+            "scout-delta": {"role": "scout"}})}  # foreman+scout dead -> [2/4]
+        rows = [angel("w5"), agent("worker-delta", "w5:p2"),
+                agent("worker-delta-2", "w5:p3")]
+        got = at.sidebar_assignments(reg, rows)
+        self.assertEqual(got, [
+            ("w5:p1", "\u2570\u2500 Angel w5", "0"),
+            ("w5:p2", "  \u2514\u2500 foreman-delta [2/4] \u251c\u2500 worker-delta", "1"),
+            ("w5:p3", "    \u2514\u2500 worker-delta-2", "2"),
+        ])
+        texts = [t for _, t, _ in got]
+        self.assertTrue(any("foreman-delta [2/4]" in t and "worker-delta" in t for t in texts))
+        self.assertNotIn("scout-delta", " ".join(texts))  # dead: no assignment/label
+        self.assertNotIn("    \u2514\u2500 worker-delta", texts)  # no phantom marker-only line
+        # unsafe foreman likewise anchors on first emittable leaf, gets no assignment
+        rows2 = [angel("w5"), agent("foreman-delta", "-bad:p9"),
+                 agent("worker-delta", "w5:p2"), agent("worker-delta-2", "w5:p3")]
+        got2 = at.sidebar_assignments(reg, rows2)
+        self.assertEqual([p for p, _, _ in got2], ["w5:p1", "w5:p2", "w5:p3"])
+        self.assertTrue(any("foreman-delta [" in t and "worker-delta" in t
+                            for _, t, _ in got2))
+
+    def test_73_sidebar_rank_padding_12_rows(self):
+        rows = [angel("w1")] + [agent(f"stranger-{i:02d}", f"w1:p{i + 2}") for i in range(11)]
+        got = at.sidebar_assignments({}, rows)
+        self.assertEqual(len(got), 12)
+        self.assertEqual([r for _, _, r in got], [f"{i:02d}" for i in range(12)])
+        self.assertEqual([p for p, _, _ in sorted(got, key=lambda t: t[2])],
+                         [p for p, _, _ in got])
+
+    def test_74_sync_run_failure_warns_stderr(self):
+        err = io.StringIO()
+        with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
+                mock.patch.object(at, "_registry", return_value=self._reg()), \
+                mock.patch.object(at, "_tree_exclude", return_value=set()), \
+                mock.patch.object(at, "_apply_agent_view", return_value=None) as view, \
+                mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="boom")) as run, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(at._sync(), 0)
+        view.assert_called_once_with()  # socket projection still attempted
+        self.assertTrue(run.call_args_list)  # metadata still attempted per assignment
+        self.assertIn("report-metadata failed", err.getvalue())
+        self.assertIn("boom", err.getvalue())
+
+    def test_75_sidebar_dict_input_excludes_tree_pane(self):
+        rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3"),
+                agent("stranger-tree", "w6:pTree")]
+        snapshot = {"panes": rows, "agents": rows}
+        with mock.patch.object(at, "_tree_exclude", return_value={"w6:pTree"}) as excl:
+            got = at.sidebar_assignments(self._reg(), snapshot)
+        excl.assert_called_once_with()
+        self.assertEqual([p for p, _, _ in got], ["w6:p1", "w6:p2", "w6:p3"])
+        self.assertNotIn("stranger-tree", " ".join(t for _, t, _ in got))
 
 
 if __name__ == "__main__":

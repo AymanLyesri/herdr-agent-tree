@@ -1,11 +1,16 @@
 # Agent Tree (Herdr plugin)
 
-A docked per-product agent tree for [Herdr](https://herdr.dev): per-workspace
-`Angel <ws>` roots (plus a legacy fallback `Angel` root) over ordo foreman
-families, with live status icons, folding,
-keyboard/mouse jump, and footer counts. One stdlib-only Python script,
-`agent_tree.py`; upstream https://github.com/dboeter/herdr-agent-tree is a
-behaviour reference only (no upstream code copied).
+A per-product agent tree for [Herdr](https://herdr.dev), rendered inside the
+native Herdr sidebar's Agent rows: per-workspace `Angel <ws>` roots (plus a
+legacy fallback `Angel` root) over ordo foreman families. The plugin itself
+has no pane entrypoint and never auto-docks a tree pane — `--sync` reports
+`tree` / `tree_rank` metadata tokens per live agent pane and applies an
+`agent.view.set` socket projection so the native sidebar sorts and labels
+rows by tree position. One stdlib-only Python script, `agent_tree.py`;
+upstream https://github.com/dboeter/herdr-agent-tree is a behaviour reference
+only (no upstream code copied). Legacy docked-UI code (`--ui` / `--ensure` /
+`--toggle` / `--startup`) remains in `agent_tree.py` unreferenced by the
+manifest, kept only as history.
 
 ## Install / link
 
@@ -21,33 +26,65 @@ Re-run `herdr plugin link /absolute/path/to/agenttree` after editing
 
 | Mode | Invoked by | Behaviour |
 |---|---|---|
-| `--ui` | docked pane (`[[panes]]` entrypoint `tree`) | raw-terminal tree UI; registers itself + heartbeat in state; never self-closes when it is the tab's only pane |
-| `--ensure` | `tab.created`, `tab.focused`, `workspace.focused`, `workspace.created` events | dock one tree as the target tab's left dock (~29 columns, clamp-bounded; see below) unless opted out / tab too narrow / zoomed |
-| `--toggle` | `agenttree.toggle` action | close + opt-out if a fresh tree is present, else clear opt-out and open as the left dock; shares `--ensure`'s layout/zoom/min-width gate, and returns 0 without opening, closing, or changing opt-out when the gate fails |
-| `--startup` | `[[startup]]` | prune registry entries to live panes first, close corroborated stale trees in every tab, then ensure the focused tab (waiting briefly for its layout, left dock as above) |
+| `--sync` | `[[startup]]`, the event hooks below, and the `agenttree.sync` action | idempotent sidebar sync (see Sidebar sync): report `tree`/`tree_rank` metadata tokens for every live agent pane (no `--ttl-ms`: values stay until replaced, cleared, or the pane closes), then apply the `agent.view.set` socket projection. Fail-open: a missing/unavailable socket never fails the sync (metadata is still attempted) and `--sync` returns 0 |
 
-Pane-closing safety: a pane is closed only when a registry entry exists, is
-expired/invalid, and the pane's title/terminal_title/label still says
-`Agent Tree` — and only via `herdr plugin pane close` (never generic
-`pane close`). A pane with no registry entry is never closed, whatever its
-title says; crash-orphan trees are left for manual close (Herdr has no
-plugin-pane list API). The registry entry is dropped only when the close is
-confirmed, or a fresh snapshot shows the pane gone.
+Legacy modes `--ui` / `--ensure` / `--toggle` / `--startup` (docked tree UI,
+auto-dock on events/startup, toggle action) are no longer referenced by
+`herdr-plugin.toml`: there is no `[[panes]]` entrypoint, no action opens or
+docks a pane, and no startup/event hook docks anything. Their code stays in
+`agent_tree.py` unreferenced (the Measured section below records how the
+docked layout was probed; it is history, not current behaviour).
 
-State lives in `$HERDR_PLUGIN_STATE_DIR/state.json`:
-`{"folded": [...], "opt_out_tabs": [...], "tree_panes": {pane_id: {"tab_id": ..., "ts": ...}}}`.
-No config file, no side setting: the tree always docks at the far left of its
-tab. It opens as a right split of the target tab's leftmost pane (Herdr split
-placement only offers `right|down`), then the freshly opened pane is swapped
-with that leftmost pane into the far-left slot and resized to ~29 columns
-(subject to Herdr's [0.1, 0.9] split-ratio clamp; see Measured below), and
-focus is restored to the pre-open focused pane (swap alone would focus the
-tree): `agent focus` first, and if that fails a directional `pane focus
---direction right` from the tree (below). If the swap fails the tree stays
-open as that right split; if only the resize fails it stays in the far-left
-slot at the split width.
+State for the legacy UI lives in `$HERDR_PLUGIN_STATE_DIR/state.json`;
+`--sync` reads the live snapshot and the read-only angel registry, plus
+(to exclude tree panes) `HERDR_PANE_ID` and that state file's `tree_panes`.
 
-## Keys / mouse
+## Sidebar sync
+
+Angel applies this to the live Herdr config (`~/.config/herdr/config.toml`);
+this plugin/family does not edit live config:
+
+```toml
+[ui.sidebar.agents]
+rows = [["state_icon", "$tree"]]
+```
+
+`--sync` (startup, events, `agenttree.sync` action) then:
+
+1. Builds the tree from the registry (`~/.local/state/angel/tasks.json`,
+   read-only) plus the live snapshot, and produces one
+   `(pane_id, tree_text, tree_rank)` assignment per live agent pane, the
+   Angel roots first by workspace, then each root's foreman branches and
+   their live leaves in tree encounter order (`├─ Angel w6`,
+   `╰─ Angel w7`, `│ └─ foreman-x [2/3]`, `│   └─ worker-x`:
+   roots `├─` (all but last) / `╰─` (last); branches/leaves use
+   `├─`/`└─` connectors with `│ `/`  ` ancestor continuation
+   by depth). Unassigned live agents come last.
+2. Branch lines append ` [<live>/<total>]` counting live vs total registry
+   agents in that branch; a dead or unsafe foreman's branch line is anchored
+   on its first emittable live leaf. Dead registry agents (no live pane)
+   appear only in those counts, never as assignments. Tree text is control-stripped and
+   capped at 80 chars; pane ids are guarded (unsafe or absent-from-snapshot
+   panes are skipped). `tree_rank` is a zero-padded total order, so lexical
+   sort equals assignment order.
+3. Runs `herdr pane report-metadata <pane_id> --source agenttree
+   --token tree=<text> --token tree_rank=<rank>` per assignment (no TTL),
+   then sends the newline-delimited JSON `agent.view.set` request below
+   over `$HERDR_SOCKET_PATH` (AF_UNIX): sort by the `tree_rank` token,
+   keep rows where the `tree` token exists, labelled `agent-tree`.
+
+```json
+{"method": "agent.view.set", "params": {"source": "plugin:agenttree", "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}], "filter": {"op": "exists", "field": {"token": "tree"}}, "label": "agent-tree"}}
+```
+
+Manifest hooks (all `--sync`, idempotent): `pane.agent_status_changed`,
+`pane.agent_detected`, `pane.created`, `pane.closed`, `pane.exited`,
+`pane.moved`, `tab.created`, `tab.closed`, `workspace.created`,
+`workspace.closed`, plus `[[startup]]`. Focus events are deliberately not
+subscribed: they fire constantly and sync does not depend on focus, so
+subscribing would be a needless storm of redundant syncs.
+
+## Keys / mouse (legacy `--ui` only; `--sync` has none)
 
 - `j` / `↓` and `k` / `↑`: move selection (clamped, no wrap)
 - `Enter` / `Space` / click: jump on a live leaf, fold/unfold a branch;
@@ -59,7 +96,7 @@ slot at the split width.
 - `q`: close this tree and keep its tab tree-free (opt-out persisted only when
   a fresh snapshot positively matches this pane to a tab; otherwise exits
   without opting out)
-- `Ctrl-C`: quit the tree process only (auto-dock may bring it back)
+- `Ctrl-C`: quit the tree process only (legacy `--ensure` could bring it back; nothing in the manifest invokes it now)
 - non-tty stdin/stdout: prints one render and exits 2
 
 ## Tree model
@@ -223,5 +260,5 @@ python3 -B -m unittest discover -s tests
 ## Not built (deliberately)
 
 Colours/config file, toggle-all action,
-event subscription, git rows, pane rename/create/colour, spawn/dispatch or any
+git rows, pane rename/create/colour, spawn/dispatch or any
 registry write, upstream code copy, tab-close from `--ui`.

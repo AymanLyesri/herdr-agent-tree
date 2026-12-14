@@ -4,33 +4,51 @@ version = "0.1.0"
 min_herdr_version = "0.9.5"
 platforms = ["linux", "macos"]
 
-[[panes]]
-id = "tree"
-title = "Agent Tree"
-placement = "split"
-command = ["python3", "agent_tree.py", "--ui"]
-
 [[actions]]
-id = "toggle"
-title = "Toggle Agent Tree"
+id = "sync"
+title = "Sync Agent Tree"
 contexts = ["global", "tab", "workspace"]
-command = ["python3", "agent_tree.py", "--toggle"]
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.agent_detected"
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.created"
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.closed"
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.exited"
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "pane.moved"
+command = ["python3", "agent_tree.py", "--sync"]
 
 [[events]]
 on = "tab.created"
-command = ["python3", "agent_tree.py", "--ensure"]
+command = ["python3", "agent_tree.py", "--sync"]
 
 [[events]]
-on = "tab.focused"
-command = ["python3", "agent_tree.py", "--ensure"]
-
-[[events]]
-on = "workspace.focused"
-command = ["python3", "agent_tree.py", "--ensure"]
+on = "tab.closed"
+command = ["python3", "agent_tree.py", "--sync"]
 
 [[events]]
 on = "workspace.created"
-command = ["python3", "agent_tree.py", "--ensure"]
+command = ["python3", "agent_tree.py", "--sync"]
+
+[[events]]
+on = "workspace.closed"
+command = ["python3", "agent_tree.py", "--sync"]
 
 [[startup]]
-command = ["python3", "agent_tree.py", "--startup"]
+command = ["python3", "agent_tree.py", "--sync"]
