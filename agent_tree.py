@@ -9,6 +9,7 @@ import os
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -415,6 +416,100 @@ def format_footer(counts, width):
     if c.get("unassigned", 0) > 0:
         text += f" unass:{c['unassigned']}"
     return text
+
+
+def sidebar_assignments(registry, agents):
+    """Ordered (pane_id, tree_text, rank_text) for live agent panes only.
+
+    `agents` is a live row list (see build_tree) or a snapshot dict.
+    Roots first by workspace (build_tree order), then each root's foreman
+    branches and their live leaves in tree encounter order, unassigned
+    live leaves last. The live foreman leaf carries its branch line
+    (`\u2502 \u2514\u2500 foreman-x [live/total]`); when the foreman is dead or
+    unsafe, the first emittable live leaf carries the branch line before
+    its own leaf connector+label. Dead registry agents appear only in
+    those counts, never as assignments. Each tree token is
+    control-stripped and capped at 80 chars.
+    """
+    if isinstance(agents, dict):
+        agents = _live_rows(agents, exclude=_tree_exclude())
+    roots = build_tree(registry, agents) or []
+    per_root = []
+    deferred = []
+    for root in roots:
+        entries = []
+        for branch in root.children or []:
+            live = [leaf for leaf in branch.children if leaf.pane_id is not None]
+            if not live:
+                continue
+            foreman = None
+            if branch.branch_id != "unassigned":
+                for leaf in live:
+                    if leaf.role == "foreman" and leaf.label == branch.label:
+                        foreman = leaf
+                        break
+            entry = (branch, live, foreman)
+            (deferred if branch.branch_id == "unassigned" else entries).append(entry)
+        per_root.append((root, entries))
+    # Branch/root connectors reflect displayed rows: last root \u2570\u2500,
+    # other roots \u251c\u2500; last branch/leaf \u2514\u2500, others \u251c\u2500 with
+    # \u2502 /two-space ancestor continuation by depth.
+    last_entry = {}
+    for root, entries in per_root:
+        # Unassigned only ever sits under the fallback (last) root.
+        combined = entries + deferred if root is roots[-1] else entries
+        if combined:
+            last_entry[root.id] = combined[-1]
+    emitted_roots = [r for r in roots if _safe_pane_id(r.pane_id)]
+    last_root_id = emitted_roots[-1].id if emitted_roots else None
+    emitted_root_ids = {r.id for r in emitted_roots}
+    out = []
+    seen = set()
+
+    def emit(pane_id, text):
+        if not _safe_pane_id(pane_id) or pane_id in seen:
+            return
+        seen.add(pane_id)
+        out.append((pane_id, _strip_controls(text)[:80]))
+
+    def emit_entry(root, entry):
+        branch, live, foreman = entry
+        is_last = last_entry.get(root.id) is entry if root is not None else False
+        conn = "\u2514" if is_last else "\u251c"
+        cont = "  " if is_last else "\u2502 "
+        root_id = root.id if root is not None else None
+        root_cont = "\u2502 " if root_id in emitted_root_ids and root_id != last_root_id else "  "
+        branch_prefix = (f"{root_cont}{conn}\u2500 {branch.label} "
+                         f"[{branch.live_children}/{branch.total_children}]")
+        anchor = None
+        if branch.branch_id != "unassigned":
+            if foreman is not None and _safe_pane_id(foreman.pane_id) and foreman.pane_id not in seen:
+                emit(foreman.pane_id, branch_prefix)
+            else:
+                # Dead/unsafe foreman: anchor branch line on first emittable leaf.
+                for leaf in live:
+                    if leaf is not foreman and _safe_pane_id(leaf.pane_id) and leaf.pane_id not in seen:
+                        anchor = leaf
+                        break
+        rest = [leaf for leaf in live if leaf is not foreman]
+        for i, leaf in enumerate(rest):
+            leaf_conn = "\u2514" if i == len(rest) - 1 else "\u251c"
+            if leaf is anchor:
+                emit(leaf.pane_id, f"{branch_prefix} {leaf_conn}\u2500 {leaf.label}")
+            else:
+                emit(leaf.pane_id, f"{root_cont}{cont}{leaf_conn}\u2500 {leaf.label}")
+
+    for root, entries in per_root:
+        if root.pane_id is not None:
+            root_conn = "\u2570" if root.id == last_root_id else "\u251c"
+            emit(root.pane_id, f"{root_conn}\u2500 {root.label}")
+        for entry in entries:
+            emit_entry(root, entry)
+    fallback = roots[-1] if roots else None
+    for entry in deferred:
+        emit_entry(fallback, entry)
+    width = len(str(len(out)))
+    return [(pane, text, f"{i:0{width}d}") for i, (pane, text) in enumerate(out)]
 
 
 def _char_width(ch):
@@ -847,6 +942,49 @@ def _heartbeat(pane_id):
     if _safe_pane_id(pane_id):
         _run(["pane", "report-metadata", pane_id, "--source", "agenttree",
               "--ttl-ms", str(HEARTBEAT_TTL_MS), "--title", "Agent Tree"])
+
+
+def _agent_view_payload():
+    return {"method": "agent.view.set", "params": {
+        "source": "plugin:agenttree",
+        "sort": [{"field": {"token": "tree_rank"}, "order": "asc"}],
+        "filter": {"op": "exists", "field": {"token": "tree"}},
+        "label": "agent-tree"}}
+
+
+def _apply_agent_view():
+    """Best-effort agent.view.set over HERDR_SOCKET_PATH; never raises."""
+    path = os.environ.get("HERDR_SOCKET_PATH")
+    if not path:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            sock.connect(path)
+            sock.sendall((json.dumps(_agent_view_payload()) + "\n").encode())
+    except Exception as exc:
+        print(f"agenttree: warning: agent.view.set failed: {exc}", file=sys.stderr)
+        return
+
+
+def _sync():
+    snapshot = _snapshot()
+    if snapshot:
+        rows = _live_rows(snapshot, exclude=_tree_exclude())
+        live_panes = {r.get("pane_id") for r in rows if _valid_pane_id(r.get("pane_id"))}
+        for pane_id, tree_text, rank_text in sidebar_assignments(_registry(), rows):
+            if not _safe_pane_id(pane_id) or pane_id not in live_panes:
+                continue
+            proc = _run(["pane", "report-metadata", pane_id, "--source", "agenttree",
+                         "--token", f"tree={tree_text}", "--token", f"tree_rank={rank_text}"])
+            if proc is None or proc.returncode != 0:
+                rc = None if proc is None else proc.returncode
+                detail = (getattr(proc, "stderr", "") or "").strip()
+                suffix = f": {detail}" if detail else ""
+                print(f"agenttree: warning: report-metadata failed for {pane_id} (rc={rc}){suffix}",
+                      file=sys.stderr)
+    _apply_agent_view()
+    return 0
 
 
 def _jump(pane_id):
@@ -1438,7 +1576,9 @@ def main(argv=None):
         return _toggle()
     if args == ["--startup"]:
         return _startup()
-    print("usage: agent_tree.py --ui|--ensure|--toggle|--startup", file=sys.stderr)
+    if args == ["--sync"]:
+        return _sync()
+    print("usage: agent_tree.py --ui|--ensure|--toggle|--startup|--sync", file=sys.stderr)
     return 2
 
 
