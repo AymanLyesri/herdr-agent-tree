@@ -439,7 +439,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     Angel attach under that Angel as depth-1 leaves (no branch header);
     otherwise they stay under the fallback root. Space-leading text is
     prefixed with U+2060, then capped at 80 codepoints incl. the anchor.
-    `has_tree_gap` is True only for non-first emitted real Angel roots.
+    `has_tree_gap` is True only for non-last emitted real Angel roots.
     """
     if isinstance(agents, dict):
         agents = _live_rows(agents, exclude=_sidebar_exclude())
@@ -527,7 +527,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
                 emit(leaf.pane_id, f"{seg}{leaf_conn}\u2500 {leaf.label}")
 
     deferred_emittable = [leaf for leaf in deferred if _safe_pane_id(leaf.pane_id)]
-    emitted_real_roots = 0
+    emitted_real_root_panes = []
     for root, entries in per_root:
         is_real = root.id.startswith("angel:")
         root_attached = [leaf for leaf in attached.get(root.id, [])
@@ -537,9 +537,8 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         total_desc = len(branch_descs) + below
         branch_pos = {id(e): i for i, e in enumerate(branch_descs)}
         if root.pane_id is not None:
-            gap = is_real and emitted_real_roots > 0
-            if emit(root.pane_id, root.label, gap=gap) and is_real:
-                emitted_real_roots += 1
+            if emit(root.pane_id, root.label) and is_real:
+                emitted_real_root_panes.append(root.pane_id)
         for entry in entries:
             pos = branch_pos.get(id(entry))
             emit_entry(entry, pos is not None and pos == total_desc - 1)
@@ -549,6 +548,9 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     for j, leaf in enumerate(deferred_emittable):
         conn = "\u2514" if j == len(deferred_emittable) - 1 else "\u251c"
         emit(leaf.pane_id, f"   {conn}\u2500 {leaf.label}")
+    nonlast_roots = set(emitted_real_root_panes[:-1])
+    if nonlast_roots:
+        out = [(pane, text, pane in nonlast_roots) for pane, text, _gap in out]
     width = len(str(len(out)))
     return [(pane, text, f"{i:0{width}d}", gap)
             for i, (pane, text, gap) in enumerate(out)]

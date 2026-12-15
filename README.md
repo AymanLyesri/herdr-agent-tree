@@ -49,7 +49,7 @@ this plugin/family does not edit live config:
 
 ```toml
 [ui.sidebar.agents]
-rows = [["$tree_gap"], ["state_icon", "$tree"]]
+rows = [["state_icon", "$tree"], ["$tree_gap"]]
 ```
 
 `--sync` (startup, events, `agenttree.sync` action) then:
@@ -69,8 +69,10 @@ rows = [["$tree_gap"], ["state_icon", "$tree"]]
    consider emitted rows only). Herdr trims leading whitespace, so
    any row that would start with a space is prefixed with an invisible
    U+2060 word-joiner anchor (the anchor counts toward the 80-char
-   cap). Non-first Angel roots also get a blank `$tree_gap` margin
-   row between trees (cleared on every other assigned pane).
+   cap). Non-last Angel roots also get a blank `$tree_gap` margin
+   row after their tree (the second configured row, blank so its
+   indent is invisible; cleared for the last root and every other
+   assigned pane).
    Unassigned live agents whose workspace has an Angel attach under
    that Angel as its last direct child (no branch header/count);
    unassigned agents with no workspace Angel come last, under the
@@ -84,7 +86,7 @@ rows = [["$tree_gap"], ["state_icon", "$tree"]]
    sort equals assignment order.
 3. Runs `herdr pane report-metadata <pane_id> --source agenttree
    --token tree=<text> --token tree_rank=<rank>` per assignment (no TTL),
-   plus `--token tree_gap=` followed by the U+2060 anchor for non-first
+   plus `--token tree_gap=` followed by the U+2060 anchor for non-last
    Angel roots only, or `--clear-token tree_gap` for every other
    assigned pane,
    then sends the newline-delimited JSON `agent.view.set` request below
