@@ -126,6 +126,19 @@ def _prefix_role(name):
     return "other"
 
 
+def _synthetic_slug(name):
+    """Canonical slug for an unregistered role-prefixed name, else None."""
+    if not name or "-" not in name or _prefix_role(name) == "other":
+        return None
+    rest = name.split("-", 1)[1]
+    while "-" in rest:
+        head, tail = rest.rsplit("-", 1)
+        if not tail.isdigit():
+            break
+        rest = head
+    return rest or None
+
+
 def _leaf_sort_key(node):
     return (STATUS_RANK.get(node.status, 4), ROLE_RANK.get(node.role, 5),
             node.label.lower(), node.pane_id or "")
@@ -208,6 +221,9 @@ def build_tree(registry, agents):
         families[slug] = {"label": _strip_controls(foremen[0] if foremen else slug), "leaves": []}
 
     unassigned = []
+    synthetic_candidates = []  # (leaf, ws, canonical slug) for unregistered role names
+    synthetic_ws = {}  # synthetic branch_id -> its own workspace
+    synthetic_branches = []
     seen_names = set()
     for row in agents or []:
         if not isinstance(row, dict):
@@ -233,15 +249,43 @@ def build_tree(registry, agents):
                             depth=2, branch_id=f"slug:{slug}", jumpable=bool(pane_id))
                 families[slug]["leaves"].append(leaf)
             else:
-                unassigned.append(Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
-                                       pane_id=pane_id, status=status, role=_prefix_role(name),
-                                       depth=2, branch_id="unassigned", jumpable=bool(pane_id)))
+                leaf = Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
+                            pane_id=pane_id, status=status, role=_prefix_role(name),
+                            depth=2, branch_id="unassigned", jumpable=bool(pane_id))
+                unassigned.append(leaf)
+                canonical = _synthetic_slug(name)
+                if canonical and pane_id is not None:
+                    synthetic_candidates.append((leaf, _row_ws(row), canonical))
         else:
             title = row.get("terminal_title_stripped") or row.get("terminal_title") or ""
             label = _strip_controls(f"{pane_id} {title}".strip() if pane_id else str(title).strip())
             unassigned.append(Node(id=f"leaf:{pane_id or label}", kind="leaf", label=label,
                                    pane_id=pane_id, status=status, role="other",
                                    depth=2, branch_id="unassigned", jumpable=bool(pane_id)))
+
+    synth_groups = {}
+    for leaf, ws, canonical in synthetic_candidates:
+        synth_groups.setdefault((ws, canonical), []).append(leaf)
+    grouped = set()
+    for (ws, canonical), members in synth_groups.items():
+        if len(members) < 2:
+            continue
+        group_leaves = sorted(members, key=_leaf_sort_key)
+        foremen = sorted(m.label for m in group_leaves if m.role == "foreman")
+        ws_part = ws or ""
+        branch_id = f"slug:{len(ws_part)}:{ws_part}:{canonical}"
+        for leaf in group_leaves:
+            leaf.branch_id = branch_id
+            grouped.add(id(leaf))
+        synthetic_ws[branch_id] = ws
+        synthetic_branches.append(Node(id=branch_id, kind="branch",
+                                       label=foremen[0] if foremen else canonical,
+                                       pane_id=None, status=_branch_status(group_leaves),
+                                       role="other", depth=1, branch_id=branch_id, jumpable=False,
+                                       live_children=sum(1 for leaf in group_leaves if leaf.pane_id is not None),
+                                       total_children=len(group_leaves), children=group_leaves))
+    if grouped:
+        unassigned = [leaf for leaf in unassigned if id(leaf) not in grouped]
 
     for slug, fam in families.items():
         for name, role in live_index[slug].items():
@@ -261,6 +305,7 @@ def build_tree(registry, agents):
                              branch_id=branch_id, jumpable=False,
                              live_children=sum(1 for leaf in leaves if leaf.pane_id is not None),
                              total_children=len(leaves), children=leaves))
+    branches.extend(synthetic_branches)
     unassigned_branch = None
     if unassigned:
         leaves = sorted(unassigned, key=_leaf_sort_key)
@@ -288,8 +333,11 @@ def build_tree(registry, agents):
     fallback_children = []
     orphan_exists = False
     for branch in branches:
-        slug = branch.id[len("slug:"):]
-        ws = resolve_ws(slug)
+        if branch.id in synthetic_ws:
+            ws = synthetic_ws[branch.id]
+        else:
+            slug = branch.id[len("slug:"):]
+            ws = resolve_ws(slug)
         if ws is not None and ws in children_by_ws:
             children_by_ws[ws].append(branch)
         else:
