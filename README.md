@@ -4,7 +4,7 @@ A per-product agent tree for [Herdr](https://herdr.dev), rendered inside the
 native Herdr sidebar's Agent rows: per-workspace `Angel <ws>` roots (plus a
 legacy fallback `Angel` root) over ordo foreman families. The plugin itself
 has no pane entrypoint and never auto-docks a tree pane — `--sync` reports
-`tree` / `tree_rank` metadata tokens per live agent pane and applies an
+`tree` / `tree_rank` / `tree_gap` metadata tokens per live agent pane and applies an
 `agent.view.set` socket projection so the native sidebar sorts and labels
 rows by tree position. One stdlib-only Python script, `agent_tree.py`;
 upstream https://github.com/dboeter/herdr-agent-tree is a behaviour reference
@@ -26,7 +26,7 @@ Re-run `herdr plugin link /absolute/path/to/agenttree` after editing
 
 | Mode | Invoked by | Behaviour |
 |---|---|---|
-| `--sync` | `[[startup]]`, the event hooks below, and the `agenttree.sync` action | idempotent sidebar sync (see Sidebar sync): report `tree`/`tree_rank` metadata tokens for every live agent pane (no `--ttl-ms`: values stay until replaced, cleared, or the pane closes), then apply the `agent.view.set` socket projection. Fail-open: a missing/unavailable socket never fails the sync (metadata is still attempted) and `--sync` returns 0 |
+| `--sync` | `[[startup]]`, the event hooks below, and the `agenttree.sync` action | idempotent sidebar sync (see Sidebar sync): report `tree`/`tree_rank` tokens (and set or clear `tree_gap`) for every live agent pane (no `--ttl-ms`: values stay until replaced, cleared, or the pane closes), then apply the `agent.view.set` socket projection. Fail-open: a missing/unavailable socket never fails the sync (metadata is still attempted) and `--sync` returns 0 |
 
 Legacy modes `--ui` / `--ensure` / `--toggle` / `--startup` (docked tree UI,
 auto-dock on events/startup, toggle action) are no longer referenced by
@@ -49,23 +49,32 @@ this plugin/family does not edit live config:
 
 ```toml
 [ui.sidebar.agents]
-rows = [["state_icon", "$tree"]]
+rows = [["$tree_gap"], ["state_icon", "$tree"]]
 ```
 
 `--sync` (startup, events, `agenttree.sync` action) then:
 
 1. Builds the tree from the registry (`~/.local/state/angel/tasks.json`,
    read-only) plus the live snapshot, and produces one
-   `(pane_id, tree_text, tree_rank)` assignment per live agent pane, the
-   Angel roots first by workspace, then each root's foreman branches and
-   their live leaves in tree encounter order (`├─ Angel w6`,
-   `│ └─ foreman-x [2/3]`, `│   └─ worker-x`, `╰─ Angel w7`,
-   `│ └─ foreman-y [2/3]`, `│   └─ worker-y`:
-   roots `├─` (all but last) / `╰─` (last); branches/leaves use
-   `├─`/`└─` connectors with a visible `│` rail at column 0 (Herdr
-   trims leading whitespace, so no text relies on leading spaces) and
-   `│ `/`  ` ancestor continuation by depth). Unassigned live agents
-   come last.
+   `(pane_id, tree_text, tree_rank, has_tree_gap)` assignment per live
+   agent pane, the Angel roots first by workspace, then each root's
+   foreman branches and their live leaves in tree encounter order
+   (`Angel w6`, `├─ foreman-x [2/3]`, `│  ├─ worker-x`,
+   `│  └─ reviewer-x`, `└─ foreman-y [2/2]`, `Angel w7`,
+   `└─ foreman-z [2/3]`: roots are bare text with no connector;
+   branches/leaves directly under a root sit at column 0 and each
+   deeper level adds 3 columns — `│  ` only when that ancestor branch
+   has another emitted sibling row below it, else 3 spaces, so there
+   is no `│` under a last sibling or a last root; last-row choices
+   consider emitted rows only). Herdr trims leading whitespace, so
+   any row that would start with a space is prefixed with an invisible
+   U+2060 word-joiner anchor (the anchor counts toward the 80-char
+   cap). Non-first Angel roots also get a blank `$tree_gap` margin
+   row between trees (cleared on every other assigned pane).
+   Unassigned live agents whose workspace has an Angel attach under
+   that Angel as its last direct child (no branch header/count);
+   unassigned agents with no workspace Angel come last, under the
+   fallback root.
 2. Branch lines append ` [<live>/<total>]` counting live vs total registry
    agents in that branch; a dead or unsafe foreman's branch line is anchored
    on its first emittable live leaf. Dead registry agents (no live pane)
@@ -75,6 +84,9 @@ rows = [["state_icon", "$tree"]]
    sort equals assignment order.
 3. Runs `herdr pane report-metadata <pane_id> --source agenttree
    --token tree=<text> --token tree_rank=<rank>` per assignment (no TTL),
+   plus `--token tree_gap=` followed by the U+2060 anchor for non-first
+   Angel roots only, or `--clear-token tree_gap` for every other
+   assigned pane,
    then sends the newline-delimited JSON `agent.view.set` request below
    over `$HERDR_SOCKET_PATH` (AF_UNIX): sort by the `tree_rank` token,
    keep rows where the `tree` token exists, labelled `agent-tree`.
