@@ -2081,5 +2081,215 @@ class SidebarSyncTests(unittest.TestCase):
         self.assertFalse(got2[0][1].startswith(" "))
 
 
+class SyntheticGroupTests(unittest.TestCase):
+    def test_89_unregistered_sidepanelv5_group(self):
+        rows = [angel("w7"),
+                agent("foreman-sidepanelv5", "w7:p2"),
+                agent("worker-sidepanelv5", "w7:p3"),
+                agent("reviewer-sidepanelv5", "w7:p4"),
+                agent("scout-sidepanelv5", "w7:p5")]
+        roots = at.build_tree({}, rows)
+        self.assertEqual([r.id for r in roots], ["angel:w7"])
+        self.assertEqual(len(roots[0].children), 1)
+        branch = roots[0].children[0]
+        self.assertEqual(branch.label, "foreman-sidepanelv5")
+        self.assertEqual((branch.live_children, branch.total_children), (4, 4))
+        self.assertEqual(branch.kind, "branch")
+        self.assertEqual(branch.depth, 1)
+        self.assertEqual([l.label for l in branch.children],
+                         ["foreman-sidepanelv5", "worker-sidepanelv5",
+                          "reviewer-sidepanelv5", "scout-sidepanelv5"])
+        for leaf in branch.children:
+            self.assertEqual(leaf.depth, 2)
+            self.assertEqual(leaf.branch_id, branch.id)
+            self.assertNotEqual(leaf.branch_id, "unassigned")
+        self.assertIn(branch.id, at.toggle_fold(set(), branch.id))
+        self.assertNotIn("unassigned", branch_ids(roots))
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 foreman-sidepanelv5 [4/4]", "1", False),
+            ("w7:p3", "\u2060   \u251c\u2500 worker-sidepanelv5", "2", False),
+            ("w7:p4", "\u2060   \u251c\u2500 reviewer-sidepanelv5", "3", False),
+            ("w7:p5", "\u2060   \u2514\u2500 scout-sidepanelv5", "4", False),
+        ])
+
+    def test_90_sliced_digit_slug_group(self):
+        rows = [angel("w7"),
+                agent("foreman-sidepanelv5", "w7:p2"),
+                agent("worker-sidepanelv5-2", "w7:p3")]
+        roots = at.build_tree({}, rows)
+        branch = roots[0].children[0]
+        self.assertEqual(branch.label, "foreman-sidepanelv5")
+        self.assertEqual((branch.live_children, branch.total_children), (2, 2))
+        self.assertEqual([l.label for l in branch.children],
+                         ["foreman-sidepanelv5", "worker-sidepanelv5-2"])
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 foreman-sidepanelv5 [2/2]", "1", False),
+            ("w7:p3", "\u2060   \u2514\u2500 worker-sidepanelv5-2", "2", False),
+        ])
+        # repeated slice components collapse to the base slug
+        roots2 = at.build_tree({}, [angel("w7"),
+                                    agent("worker-foo-2-2", "w7:p2"),
+                                    agent("scout-foo", "w7:p3")])
+        branch2 = roots2[0].children[0]
+        self.assertEqual(branch2.label, "foo")
+        self.assertEqual([l.label for l in branch2.children],
+                         ["worker-foo-2-2", "scout-foo"])
+
+    def test_91_no_foreman_group_anchored(self):
+        rows = [angel("w7"),
+                agent("worker-foo", "w7:p2"),
+                agent("scout-foo", "w7:p3")]
+        roots = at.build_tree({}, rows)
+        branch = roots[0].children[0]
+        self.assertEqual(branch.label, "foo")
+        self.assertEqual((branch.live_children, branch.total_children), (2, 2))
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 foo [2/2] \u251c\u2500 worker-foo", "1", False),
+            ("w7:p3", "\u2060   \u2514\u2500 scout-foo", "2", False),
+        ])
+
+    def test_92_cross_workspace_not_merged(self):
+        rows = [angel("w6"), angel("w7"),
+                agent("foreman-foo", "w6:p2"), agent("worker-foo", "w6:p3"),
+                agent("scout-foo", "w7:p2"), agent("reviewer-foo", "w7:p3")]
+        roots = at.build_tree({}, rows)
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w7"])
+        branches = [r.children[0] for r in roots]
+        self.assertEqual([b.label for b in branches], ["foreman-foo", "foo"])
+        self.assertEqual([(b.live_children, b.total_children) for b in branches], [(2, 2), (2, 2)])
+        self.assertNotEqual(branches[0].id, branches[1].id)
+        for root, branch in zip(roots, branches):
+            for leaf in branch.children:
+                self.assertEqual(leaf.branch_id, branch.id)
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w6:p1", "Angel w6", "0", False),
+            ("w6:p2", "\u2514\u2500 foreman-foo [2/2]", "1", False),
+            ("w6:p3", "\u2060   \u2514\u2500 worker-foo", "2", False),
+            ("w7:p1", "Angel w7", "3", True),
+            ("w7:p3", "\u2514\u2500 foo [2/2] \u251c\u2500 reviewer-foo", "4", False),
+            ("w7:p2", "\u2060   \u2514\u2500 scout-foo", "5", False),
+        ])
+
+    def test_93_dead_counts_coexist_with_synthetic(self):
+        reg = {"alpha": record("working", {
+            "foreman-alpha": {"role": "foreman"},
+            "worker-alpha": {"role": "worker"},
+            "scout-alpha": {"role": "scout"}})}
+        rows = [angel("w7"),
+                agent("foreman-alpha", "w7:p2"), agent("worker-alpha", "w7:p3"),
+                agent("foreman-gamma", "w7:p4"), agent("worker-gamma", "w7:p5"),
+                agent("reviewer-gamma", "w7:p6"), agent("scout-gamma", "w7:p7")]
+        roots = at.build_tree(reg, rows)
+        by_id = {b.id: b for b in roots[0].children}
+        known = by_id["slug:alpha"]
+        self.assertEqual(known.label, "foreman-alpha")
+        self.assertEqual((known.live_children, known.total_children), (2, 3))
+        dead = [l for l in known.children if l.pane_id is None]
+        self.assertEqual([l.label for l in dead], ["scout-alpha"])
+        self.assertEqual(dead[0].branch_id, "slug:alpha")
+        synth = [b for b in roots[0].children if b.id != "slug:alpha"][0]
+        self.assertEqual(synth.label, "foreman-gamma")
+        self.assertEqual((synth.live_children, synth.total_children), (4, 4))
+        self.assertEqual(at.sidebar_assignments(reg, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u251c\u2500 foreman-alpha [2/3]", "1", False),
+            ("w7:p3", "\u2502  \u2514\u2500 worker-alpha", "2", False),
+            ("w7:p4", "\u2514\u2500 foreman-gamma [4/4]", "3", False),
+            ("w7:p5", "\u2060   \u251c\u2500 worker-gamma", "4", False),
+            ("w7:p6", "\u2060   \u251c\u2500 reviewer-gamma", "5", False),
+            ("w7:p7", "\u2060   \u2514\u2500 scout-gamma", "6", False),
+        ])
+
+    def test_94_paneless_pair_no_synthetic_branch(self):
+        def paneless(name):
+            row = agent(name, "w7:p9")
+            row["pane_id"] = None
+            return row
+        rows = [angel("w7"), paneless("worker-foo"), paneless("scout-foo")]
+        roots = at.build_tree({}, rows)
+        branches = [b for r in roots for b in r.children]
+        self.assertNotIn("foo", [b.label for b in branches])
+        unassigned = [b for b in branches if b.id == "unassigned"]
+        self.assertEqual(len(unassigned), 1)
+        self.assertEqual([l.label for l in unassigned[0].children],
+                         ["worker-foo", "scout-foo"])
+        self.assertTrue(all(l.branch_id == "unassigned"
+                            for l in unassigned[0].children))
+        self.assertEqual(at.sidebar_assignments({}, rows),
+                         [("w7:p1", "Angel w7", "0", False)])
+
+    def test_95_paneless_excluded_from_synthetic_branch(self):
+        def paneless(name):
+            row = agent(name, "w7:p9")
+            row["pane_id"] = None
+            return row
+        rows = [angel("w7"),
+                agent("foreman-foo", "w7:p2"), agent("worker-foo", "w7:p3"),
+                paneless("scout-foo")]
+        roots = at.build_tree({}, rows)
+        synth = [b for r in roots for b in r.children if b.id != "unassigned"]
+        self.assertEqual(len(synth), 1)
+        branch = synth[0]
+        self.assertEqual(branch.label, "foreman-foo")
+        self.assertEqual((branch.live_children, branch.total_children), (2, 2))
+        self.assertEqual([l.label for l in branch.children],
+                         ["foreman-foo", "worker-foo"])
+        stray = by_label(roots, "scout-foo")
+        self.assertEqual(len(stray), 1)
+        self.assertEqual(stray[0].branch_id, "unassigned")
+        self.assertIsNone(stray[0].pane_id)
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 foreman-foo [2/2]", "1", False),
+            ("w7:p3", "\u2060   \u2514\u2500 worker-foo", "2", False),
+        ])
+
+    def test_96_slug_without_family_synthetic_group(self):
+        reg = {"build": record("working", {})}
+        rows = [angel("w7"),
+                agent("foreman-build", "w7:p2"), agent("worker-build", "w7:p3")]
+        roots = at.build_tree(reg, rows)
+        self.assertEqual(len(roots[0].children), 1)
+        branch = roots[0].children[0]
+        self.assertEqual(branch.label, "foreman-build")
+        self.assertEqual(branch.id, "slug:2:w7:build")
+        self.assertEqual((branch.live_children, branch.total_children), (2, 2))
+        self.assertEqual([l.label for l in branch.children],
+                         ["foreman-build", "worker-build"])
+        for leaf in branch.children:
+            self.assertEqual(leaf.branch_id, branch.id)
+        self.assertIn(branch.id, at.toggle_fold(set(), branch.id))
+        self.assertEqual(at.sidebar_assignments(reg, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 foreman-build [2/2]", "1", False),
+            ("w7:p3", "\u2060   \u2514\u2500 worker-build", "2", False),
+        ])
+
+    def test_97_digit_suffix_shares_base_branch(self):
+        rows = [angel("w7"),
+                agent("worker-build", "w7:p2"), agent("scout-build", "w7:p3"),
+                agent("worker-build-2", "w7:p4"), agent("scout-build-2", "w7:p5")]
+        roots = at.build_tree({}, rows)
+        self.assertEqual(len(roots[0].children), 1)
+        branch = roots[0].children[0]
+        self.assertEqual(branch.label, "build")
+        self.assertEqual((branch.live_children, branch.total_children), (4, 4))
+        self.assertEqual([l.label for l in branch.children],
+                         ["worker-build", "worker-build-2",
+                          "scout-build", "scout-build-2"])
+        for leaf in branch.children:
+            self.assertEqual(leaf.branch_id, branch.id)
+        self.assertEqual(at.sidebar_assignments({}, rows), [
+            ("w7:p1", "Angel w7", "0", False),
+            ("w7:p2", "\u2514\u2500 build [4/4] \u251c\u2500 worker-build", "1", False),
+            ("w7:p4", "\u2060   \u251c\u2500 worker-build-2", "2", False),
+            ("w7:p3", "\u2060   \u251c\u2500 scout-build", "3", False),
+            ("w7:p5", "\u2060   \u2514\u2500 scout-build-2", "4", False),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

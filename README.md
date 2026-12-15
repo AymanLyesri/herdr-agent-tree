@@ -136,7 +136,13 @@ subscribing would be a needless storm of redundant syncs.
   stages `planning`/`working`/`review`, joined to live snapshot rows by exact
   agent `name` only. Slug resolution is registry-membership first (longest slug
   wins), then a role-prefix parse fallback, so sliced workers and digit-ending
-  slugs stay with their family.
+  slugs stay with their family. Unregistered role-prefixed live agents sharing
+  a parsed slug within a workspace form an implicit family branch (live members
+  only); singletons and non-role names stay Unassigned, and registry-known
+  families are unchanged. For unregistered names a trailing `-<digits>` is
+  read as a slice ordinal, so an unregistered slug legitimately ending in
+  `-<digits>` in the same workspace shares the base slug's branch
+  (registry-known slugs unaffected because resolve_slug matches first).
 - Registry agents with no live pane are dead `?` leaves under their family,
   counted only in the footer `dead`. Live orphans/strangers/unnamed panes go to
   one jumpable `Unassigned` branch — every live pane and every live-registry
