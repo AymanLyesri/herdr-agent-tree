@@ -424,17 +424,22 @@ def _is_agent_row(row):
 
 
 def sidebar_assignments(registry, agents, _membership_filtered=False):
-    """Ordered (pane_id, tree_text, rank_text) for live agent panes only.
+    """Ordered (pane_id, tree_text, rank_text, has_tree_gap) for live panes.
 
     `agents` is a live row list (see build_tree) or a snapshot dict.
-    Roots first by workspace (build_tree order), then each root's foreman
-    branches and their live leaves in tree encounter order, unassigned
-    live leaves last. The live foreman leaf carries its branch line
-    (`\u2502 \u2514\u2500 foreman-x [live/total]`); when the foreman is dead or
-    unsafe, the first emittable live leaf carries the branch line before
-    its own leaf connector+label. Dead registry agents appear only in
-    those counts, never as assignments. Each tree token is
-    control-stripped and capped at 80 chars.
+    Bare `Angel <ws>` roots (fallback `Angel` when synthesised); branches
+    and leaves directly under a root are depth 1 at column 0, each deeper
+    level adds 3 columns (`│  ` under a branch with another emitted
+    sibling row below, else 3 spaces). Last-row determination uses only
+    emitted rows. The live foreman leaf carries its branch line
+    (`├─ foreman-x [live/total]`); when the foreman is dead or unsafe, the
+    first emittable live leaf carries the branch line before its own leaf
+    connector+label. Dead registry agents appear only in those counts,
+    never as assignments. Unassigned leaves whose workspace has a real
+    Angel attach under that Angel as depth-1 leaves (no branch header);
+    otherwise they stay under the fallback root. Space-leading text is
+    prefixed with U+2060, then capped at 80 codepoints incl. the anchor.
+    `has_tree_gap` is True only for non-first emitted real Angel roots.
     """
     if isinstance(agents, dict):
         agents = _live_rows(agents, exclude=_sidebar_exclude())
@@ -442,82 +447,111 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         agents = [row for row in agents if isinstance(row, dict)
                   and (_membership_filtered or _is_agent_row(row))]
     roots = build_tree(registry, agents) or []
-    per_root = []
+    pane_ws = {}
+    for row in agents or []:
+        pane = row.get("pane_id") if isinstance(row, dict) else None
+        if isinstance(pane, str) and pane not in pane_ws:
+            ws = _row_ws(row)
+            if ws:
+                pane_ws[pane] = ws
+    real_by_ws = {r.id[len("angel:"):]: r for r in roots if r.id.startswith("angel:")}
+    attached = {}
     deferred = []
+    per_root = []
     for root in roots:
         entries = []
         for branch in root.children or []:
+            if branch.branch_id == "unassigned":
+                for leaf in branch.children or []:
+                    if leaf.pane_id is None:
+                        continue
+                    target = (real_by_ws.get(pane_ws.get(leaf.pane_id))
+                              if isinstance(leaf.pane_id, str) else None)
+                    if target is not None:
+                        attached.setdefault(target.id, []).append(leaf)
+                    else:
+                        deferred.append(leaf)
+                continue
             live = [leaf for leaf in branch.children if leaf.pane_id is not None]
             if not live:
                 continue
             foreman = None
-            if branch.branch_id != "unassigned":
-                for leaf in live:
-                    if leaf.role == "foreman" and leaf.label == branch.label:
-                        foreman = leaf
-                        break
-            entry = (branch, live, foreman)
-            (deferred if branch.branch_id == "unassigned" else entries).append(entry)
+            for leaf in live:
+                if leaf.role == "foreman" and leaf.label == branch.label:
+                    foreman = leaf
+                    break
+            entries.append((branch, live, foreman))
         per_root.append((root, entries))
-    # Branch/root connectors reflect displayed rows: last root \u2570\u2500,
-    # other roots \u251c\u2500; last branch/leaf \u2514\u2500, others \u251c\u2500 with
-    # \u2502 /two-space ancestor continuation by depth.
-    last_entry = {}
-    for root, entries in per_root:
-        # Unassigned only ever sits under the fallback (last) root.
-        combined = entries + deferred if root is roots[-1] else entries
-        if combined:
-            last_entry[root.id] = combined[-1]
-    emitted_roots = [r for r in roots if _safe_pane_id(r.pane_id)]
-    last_root_id = emitted_roots[-1].id if emitted_roots else None
-    emitted_root_ids = {r.id for r in emitted_roots}
+
+    def branch_emittable(entry):
+        return any(_safe_pane_id(leaf.pane_id) for leaf in entry[1])
+
     out = []
     seen = set()
 
-    def emit(pane_id, text):
+    def emit(pane_id, text, gap=False):
         if not _safe_pane_id(pane_id) or pane_id in seen:
-            return
+            return False
         seen.add(pane_id)
-        out.append((pane_id, _strip_controls(text)[:80]))
+        t = _strip_controls(text)
+        if t[:1] == " ":
+            t = "\u2060" + t
+        out.append((pane_id, t[:80], gap))
+        return True
 
-    def emit_entry(root, entry):
+    def emit_entry(entry, is_last):
         branch, live, foreman = entry
-        is_last = last_entry.get(root.id) is entry if root is not None else False
         conn = "\u2514" if is_last else "\u251c"
-        cont = "  " if is_last else "\u2502 "
-        root_id = root.id if root is not None else None
-        root_cont = "\u2502 " if root_id in emitted_root_ids and root_id != last_root_id else "\u2502 "
-        branch_prefix = (f"{root_cont}{conn}\u2500 {branch.label} "
+        branch_prefix = (f"{conn}\u2500 {branch.label} "
                          f"[{branch.live_children}/{branch.total_children}]")
+        seg = "   " if is_last else "\u2502  "
         anchor = None
-        if branch.branch_id != "unassigned":
-            if foreman is not None and _safe_pane_id(foreman.pane_id) and foreman.pane_id not in seen:
-                emit(foreman.pane_id, branch_prefix)
-            else:
-                # Dead/unsafe foreman: anchor branch line on first emittable leaf.
-                for leaf in live:
-                    if leaf is not foreman and _safe_pane_id(leaf.pane_id) and leaf.pane_id not in seen:
-                        anchor = leaf
-                        break
-        rest = [leaf for leaf in live if leaf is not foreman]
-        for i, leaf in enumerate(rest):
-            leaf_conn = "\u2514" if i == len(rest) - 1 else "\u251c"
+        if foreman is not None and _safe_pane_id(foreman.pane_id) and foreman.pane_id not in seen:
+            emit(foreman.pane_id, branch_prefix)
+        else:
+            # Dead/unsafe foreman: anchor branch line on first emittable leaf.
+            for leaf in live:
+                if leaf is not foreman and _safe_pane_id(leaf.pane_id) and leaf.pane_id not in seen:
+                    anchor = leaf
+                    break
+        rest = [leaf for leaf in live
+                if leaf is not foreman and _safe_pane_id(leaf.pane_id)]
+        last_rest = rest[-1] if rest else None
+        for leaf in rest:
+            if leaf.pane_id in seen:
+                continue
+            leaf_conn = "\u2514" if leaf is last_rest else "\u251c"
             if leaf is anchor:
                 emit(leaf.pane_id, f"{branch_prefix} {leaf_conn}\u2500 {leaf.label}")
             else:
-                emit(leaf.pane_id, f"{root_cont}{cont}{leaf_conn}\u2500 {leaf.label}")
+                emit(leaf.pane_id, f"{seg}{leaf_conn}\u2500 {leaf.label}")
 
+    deferred_emittable = [leaf for leaf in deferred if _safe_pane_id(leaf.pane_id)]
+    emitted_real_roots = 0
     for root, entries in per_root:
+        is_real = root.id.startswith("angel:")
+        root_attached = [leaf for leaf in attached.get(root.id, [])
+                         if _safe_pane_id(leaf.pane_id)]
+        branch_descs = [e for e in entries if branch_emittable(e)]
+        below = len(root_attached) + (0 if is_real or not deferred_emittable else 1)
+        total_desc = len(branch_descs) + below
+        branch_pos = {id(e): i for i, e in enumerate(branch_descs)}
         if root.pane_id is not None:
-            root_conn = "\u2570" if root.id == last_root_id else "\u251c"
-            emit(root.pane_id, f"{root_conn}\u2500 {root.label}")
+            gap = is_real and emitted_real_roots > 0
+            if emit(root.pane_id, root.label, gap=gap) and is_real:
+                emitted_real_roots += 1
         for entry in entries:
-            emit_entry(root, entry)
-    fallback = roots[-1] if roots else None
-    for entry in deferred:
-        emit_entry(fallback, entry)
+            pos = branch_pos.get(id(entry))
+            emit_entry(entry, pos is not None and pos == total_desc - 1)
+        for j, leaf in enumerate(root_attached):
+            conn = "\u2514" if len(branch_descs) + j == total_desc - 1 else "\u251c"
+            emit(leaf.pane_id, f"{conn}\u2500 {leaf.label}")
+    for j, leaf in enumerate(deferred_emittable):
+        conn = "\u2514" if j == len(deferred_emittable) - 1 else "\u251c"
+        emit(leaf.pane_id, f"   {conn}\u2500 {leaf.label}")
     width = len(str(len(out)))
-    return [(pane, text, f"{i:0{width}d}") for i, (pane, text) in enumerate(out)]
+    return [(pane, text, f"{i:0{width}d}", gap)
+            for i, (pane, text, gap) in enumerate(out)]
 
 
 def _char_width(ch):
@@ -1053,12 +1087,17 @@ def _sync():
             rows = [r for r in rows if r.get("pane_id") in agent_panes]
             membership_filtered = True
         live_panes = {r.get("pane_id") for r in rows if _valid_pane_id(r.get("pane_id"))}
-        for pane_id, tree_text, rank_text in sidebar_assignments(
+        for pane_id, tree_text, rank_text, has_gap in sidebar_assignments(
                 _registry(), rows, _membership_filtered=membership_filtered):
             if not _safe_pane_id(pane_id) or pane_id not in live_panes:
                 continue
-            proc = _run(["pane", "report-metadata", pane_id, "--source", "agenttree",
-                         "--token", f"tree={tree_text}", "--token", f"tree_rank={rank_text}"])
+            argv = ["pane", "report-metadata", pane_id, "--source", "agenttree",
+                    "--token", f"tree={tree_text}", "--token", f"tree_rank={rank_text}"]
+            if has_gap:
+                argv += ["--token", "tree_gap=\u2060"]
+            else:
+                argv += ["--clear-token", "tree_gap"]
+            proc = _run(argv)
             if proc is None or proc.returncode != 0:
                 rc = None if proc is None else proc.returncode
                 detail = (getattr(proc, "stderr", "") or "").strip()
