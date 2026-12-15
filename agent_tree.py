@@ -487,7 +487,8 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     Angel attach under that Angel as depth-1 leaves (no branch header);
     otherwise they stay under the fallback root. Space-leading text is
     prefixed with U+2060, then capped at 80 codepoints incl. the anchor.
-    `has_tree_gap` is True only for non-last emitted real Angel roots.
+    `has_tree_gap` is True only on the last emitted row of each
+    non-last emitted real Angel tree.
     """
     if isinstance(agents, dict):
         agents = _live_rows(agents, exclude=_sidebar_exclude())
@@ -575,8 +576,9 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
                 emit(leaf.pane_id, f"{seg}{leaf_conn}\u2500 {leaf.label}")
 
     deferred_emittable = [leaf for leaf in deferred if _safe_pane_id(leaf.pane_id)]
-    emitted_real_root_panes = []
+    real_group_lasts = []
     for root, entries in per_root:
+        group_start = len(out)
         is_real = root.id.startswith("angel:")
         root_attached = [leaf for leaf in attached.get(root.id, [])
                          if _safe_pane_id(leaf.pane_id)]
@@ -585,20 +587,21 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         total_desc = len(branch_descs) + below
         branch_pos = {id(e): i for i, e in enumerate(branch_descs)}
         if root.pane_id is not None:
-            if emit(root.pane_id, root.label) and is_real:
-                emitted_real_root_panes.append(root.pane_id)
+            emit(root.pane_id, root.label)
         for entry in entries:
             pos = branch_pos.get(id(entry))
             emit_entry(entry, pos is not None and pos == total_desc - 1)
         for j, leaf in enumerate(root_attached):
             conn = "\u2514" if len(branch_descs) + j == total_desc - 1 else "\u251c"
             emit(leaf.pane_id, f"{conn}\u2500 {leaf.label}")
+        if is_real and len(out) > group_start:
+            real_group_lasts.append(out[-1][0])
     for j, leaf in enumerate(deferred_emittable):
         conn = "\u2514" if j == len(deferred_emittable) - 1 else "\u251c"
         emit(leaf.pane_id, f"   {conn}\u2500 {leaf.label}")
-    nonlast_roots = set(emitted_real_root_panes[:-1])
-    if nonlast_roots:
-        out = [(pane, text, pane in nonlast_roots) for pane, text, _gap in out]
+    gap_panes = set(real_group_lasts[:-1])
+    if gap_panes:
+        out = [(pane, text, pane in gap_panes) for pane, text, _gap in out]
     width = len(str(len(out)))
     return [(pane, text, f"{i:0{width}d}", gap)
             for i, (pane, text, gap) in enumerate(out)]

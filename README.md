@@ -69,10 +69,10 @@ rows = [["state_icon", "$tree"], ["$tree_gap"]]
    consider emitted rows only). Herdr trims leading whitespace, so
    any row that would start with a space is prefixed with an invisible
    U+2060 word-joiner anchor (the anchor counts toward the 80-char
-   cap). Non-last Angel roots also get a blank `$tree_gap` margin
-   row after their tree (the second configured row, blank so its
-   indent is invisible; cleared for the last root and every other
-   assigned pane).
+   cap). The last row of each non-last emitted Angel tree also
+   gets a blank `$tree_gap` margin row (the second configured row,
+   blank so its indent is invisible; cleared for the last tree and
+   every other assigned pane).
    Unassigned live agents whose workspace has an Angel attach under
    that Angel as its last direct child (no branch header/count);
    unassigned agents with no workspace Angel come last, under the
@@ -86,9 +86,9 @@ rows = [["state_icon", "$tree"], ["$tree_gap"]]
    sort equals assignment order.
 3. Runs `herdr pane report-metadata <pane_id> --source agenttree
    --token tree=<text> --token tree_rank=<rank>` per assignment (no TTL),
-   plus `--token tree_gap=` followed by the U+2060 anchor for non-last
-   Angel roots only, or `--clear-token tree_gap` for every other
-   assigned pane,
+   plus `--token tree_gap=` followed by the U+2060 anchor for the
+   last row of a non-last Angel tree only, or `--clear-token tree_gap`
+   for every other assigned pane,
    then sends the newline-delimited JSON `agent.view.set` request below
    over `$HERDR_SOCKET_PATH` (AF_UNIX): sort by the `tree_rank` token,
    keep rows where the `tree` token exists, labelled `agent-tree`.
