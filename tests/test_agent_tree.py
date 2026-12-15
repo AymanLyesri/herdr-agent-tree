@@ -2165,10 +2165,10 @@ class SyntheticGroupTests(unittest.TestCase):
             for leaf in branch.children:
                 self.assertEqual(leaf.branch_id, branch.id)
         self.assertEqual(at.sidebar_assignments({}, rows), [
-            ("w6:p1", "Angel w6", "0", False),
+            ("w6:p1", "Angel w6", "0", True),
             ("w6:p2", "\u2514\u2500 foreman-foo [2/2]", "1", False),
             ("w6:p3", "\u2060   \u2514\u2500 worker-foo", "2", False),
-            ("w7:p1", "Angel w7", "3", True),
+            ("w7:p1", "Angel w7", "3", False),
             ("w7:p3", "\u2514\u2500 foo [2/2] \u251c\u2500 reviewer-foo", "4", False),
             ("w7:p2", "\u2060   \u2514\u2500 scout-foo", "5", False),
         ])
