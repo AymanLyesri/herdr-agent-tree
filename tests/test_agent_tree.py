@@ -1462,10 +1462,10 @@ class SidebarSyncTests(unittest.TestCase):
     def test_67_sidebar_multi_root_lines_ranks_counts(self):
         got = at.sidebar_assignments(self._reg(), self._rows())
         self.assertEqual(got, [
-            ("w6:p1", "Angel w6", "0", False),
+            ("w6:p1", "Angel w6", "0", True),
             ("w6:p2", "\u2514\u2500 foreman-alpha [2/3]", "1", False),
             ("w6:p3", "\u2060   \u2514\u2500 worker-alpha", "2", False),
-            ("w7:p1", "Angel w7", "3", True),
+            ("w7:p1", "Angel w7", "3", False),
             ("w7:p2", "\u2514\u2500 foreman-beta [2/3]", "4", False),
             ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "5", False),
             ("w9:p9", "\u2060   \u2514\u2500 stranger-x", "6", False),
@@ -1609,7 +1609,7 @@ class SidebarSyncTests(unittest.TestCase):
 
     def test_71_readme_sidebar_config(self):
         readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
-        self.assertIn('[ui.sidebar.agents]\nrows = [["$tree_gap"], ["state_icon", "$tree"]]', readme)
+        self.assertIn('[ui.sidebar.agents]\nrows = [["state_icon", "$tree"], ["$tree_gap"]]', readme)
         self.assertNotIn("rows = []", readme)
         self.assertNotIn("--ensure` | `tab.created`", readme)
         self.assertIn("├─", readme)
@@ -1712,10 +1712,10 @@ class SidebarSyncTests(unittest.TestCase):
                  "workspace_id": "w9", "tab_id": "w9:t1"}
         rows = self._rows() + [plain]
         expected = [
-            ("w6:p1", "Angel w6", "0", False),
+            ("w6:p1", "Angel w6", "0", True),
             ("w6:p2", "\u2514\u2500 foreman-alpha [2/3]", "1", False),
             ("w6:p3", "\u2060   \u2514\u2500 worker-alpha", "2", False),
-            ("w7:p1", "Angel w7", "3", True),
+            ("w7:p1", "Angel w7", "3", False),
             ("w7:p2", "\u2514\u2500 foreman-beta [2/3]", "4", False),
             ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "5", False),
             ("w9:p9", "\u2060   \u2514\u2500 stranger-x", "6", False),
@@ -2009,7 +2009,7 @@ class SidebarSyncTests(unittest.TestCase):
                 agent("foreman-question", "w9:p5")]
         got = at.sidebar_assignments(reg, rows)
         self.assertEqual(got, [
-            ("w6:p1", "Angel w6", "00", False),
+            ("w6:p1", "Angel w6", "00", True),
             ("w6:p2", "\u251c\u2500 foreman-alpha [3/4]", "01", False),
             ("w6:p3", "\u2502  \u251c\u2500 worker-alpha", "02", False),
             ("w6:p4", "\u2502  \u2514\u2500 reviewer-alpha", "03", False),
@@ -2018,7 +2018,7 @@ class SidebarSyncTests(unittest.TestCase):
             ("w7:p1", "Angel w7", "06", True),
             ("w7:p2", "\u2514\u2500 foreman-gamma [2/3]", "07", False),
             ("w7:p3", "\u2060   \u2514\u2500 worker-gamma", "08", False),
-            ("w9:p1", "Angel w9", "09", True),
+            ("w9:p1", "Angel w9", "09", False),
             ("w9:p2", "\u251c\u2500 foreman-delta [3/5]", "10", False),
             ("w9:p3", "\u2502  \u251c\u2500 worker-delta", "11", False),
             ("w9:p4", "\u2502  \u2514\u2500 reviewer-delta", "12", False),
@@ -2033,15 +2033,15 @@ class SidebarSyncTests(unittest.TestCase):
         self.assertNotIn("\u2502", next(t for t in texts if "worker-beta" in t))
         self.assertNotIn("\u2502", next(t for t in texts if "worker-gamma" in t))
 
-    def test_85_sync_tree_gap_only_nonfirst_roots(self):
+    def test_85_sync_tree_gap_only_nonlast_roots(self):
         with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), mock.patch.object(at, "_registry", return_value=self._reg()), mock.patch.object(at, "_sidebar_exclude", return_value=set()), mock.patch.object(at, "_apply_agent_view", return_value=None), mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
             self.assertEqual(at._sync(), 0)
         by_pane = {argv[2]: argv for argv in (c.args[0] for c in run.call_args_list)}
-        self.assertIn("tree_gap=\u2060", by_pane["w7:p1"])
-        self.assertNotIn("--clear-token", by_pane["w7:p1"])
+        self.assertIn("tree_gap=\u2060", by_pane["w6:p1"])
+        self.assertNotIn("--clear-token", by_pane["w6:p1"])
         self.assertEqual(sum("tree_gap=\u2060" in argv for argv in by_pane.values()), 1)
         for pane, argv in by_pane.items():
-            if pane == "w7:p1":
+            if pane == "w6:p1":
                 continue
             self.assertIn("--clear-token", argv, pane)
             self.assertIn("tree_gap", argv, pane)
