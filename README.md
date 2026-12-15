@@ -294,3 +294,7 @@ python3 -B -m unittest discover -s tests
 Colours/config file, toggle-all action,
 git rows, pane rename/create/colour, spawn/dispatch or any
 registry write, upstream code copy, tab-close from `--ui`.
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for the full text.
