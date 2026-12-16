@@ -77,10 +77,12 @@ rows = [["state_icon", "$tree"], ["$tree_gap"]]
    that Angel as its last direct child (no branch header/count);
    unassigned agents with no workspace Angel come last, under the
    fallback root.
-2. Branch lines append ` [<live>/<total>]` counting live vs total registry
-   agents in that branch; a dead or unsafe foreman's branch line is anchored
-   on its first emittable live leaf. Dead registry agents (no live pane)
-   appear only in those counts, never as assignments. Tree text is control-stripped and
+2. Branch lines append ` [<live>/<total>]` counting live vs total child
+   agents in that branch (the branch's own foreman is not counted); a dead
+   or unsafe foreman's branch line is anchored on its first emittable live
+   leaf. Dead registered children (the branch's own foreman excepted)
+   appear only in those counts, never as assignments. Tree text is
+   control-stripped and
    capped at 80 chars; pane ids are guarded (unsafe or absent-from-snapshot
    panes are skipped). `tree_rank` is a zero-padded total order, so lexical
    sort equals assignment order.
@@ -151,7 +153,8 @@ subscribing would be a needless storm of redundant syncs.
   agent appears exactly once.
 - Status icons: blocked `✗`, working `●`, done `✓`, idle `○`, unknown/dead `?`.
   Order: blocked > working > done > idle > unknown; branches by aggregate rank
-  then label. Branches show `[live/total]` child counts.
+  then label. Branches show `[live/total]` child counts (the branch's own
+  foreman excluded).
 - Footer (width ≥ 64): `blocked B · working W · done D · idle I · unknown U · dead X · unassigned N`;
   narrow: `✗B ●W ✓D ○I ?U dead:X`. A ` (stale)` suffix appears when snapshot polls fail.
 - Refresh: poll `herdr api snapshot` every 1s while the tree pane is focused,
