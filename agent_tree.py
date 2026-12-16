@@ -149,6 +149,13 @@ def _branch_status(leaves):
     return RANK_STATUS[min(live_ranks)] if live_ranks else "unknown"
 
 
+def _child_counts(leaves, label):
+    """(live, total) children of a branch, excluding its own foreman leaf."""
+    own = next((leaf for leaf in leaves if leaf.role == "foreman" and leaf.label == label), None)
+    kids = [leaf for leaf in leaves if leaf is not own]
+    return sum(1 for leaf in kids if leaf.pane_id is not None), len(kids)
+
+
 def _is_tree_row(row):
     return any(row.get(f) is not None and _strip_controls(row.get(f)) == "Agent Tree"
                for f in ("title", "terminal_title", "terminal_title_stripped", "label"))
@@ -278,12 +285,14 @@ def build_tree(registry, agents):
             leaf.branch_id = branch_id
             grouped.add(id(leaf))
         synthetic_ws[branch_id] = ws
+        label = foremen[0] if foremen else canonical
+        live_children, total_children = _child_counts(group_leaves, label)
         synthetic_branches.append(Node(id=branch_id, kind="branch",
-                                       label=foremen[0] if foremen else canonical,
+                                       label=label,
                                        pane_id=None, status=_branch_status(group_leaves),
                                        role="other", depth=1, branch_id=branch_id, jumpable=False,
-                                       live_children=sum(1 for leaf in group_leaves if leaf.pane_id is not None),
-                                       total_children=len(group_leaves), children=group_leaves))
+                                       live_children=live_children,
+                                       total_children=total_children, children=group_leaves))
     if grouped:
         unassigned = [leaf for leaf in unassigned if id(leaf) not in grouped]
 
@@ -300,11 +309,12 @@ def build_tree(registry, agents):
     for slug, fam in families.items():
         leaves = sorted(fam["leaves"], key=_leaf_sort_key)
         branch_id = f"slug:{slug}"
+        live_children, total_children = _child_counts(leaves, fam["label"])
         branches.append(Node(id=branch_id, kind="branch", label=fam["label"], pane_id=None,
                              status=_branch_status(leaves), role="other", depth=1,
                              branch_id=branch_id, jumpable=False,
-                             live_children=sum(1 for leaf in leaves if leaf.pane_id is not None),
-                             total_children=len(leaves), children=leaves))
+                             live_children=live_children,
+                             total_children=total_children, children=leaves))
     branches.extend(synthetic_branches)
     unassigned_branch = None
     if unassigned:
