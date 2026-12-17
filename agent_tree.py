@@ -481,8 +481,68 @@ def _is_agent_row(row):
                 or row.get("agent_status") is not None)
 
 
+def _row_cwd(row):
+    for key in ("cwd", "foreground_cwd"):
+        val = row.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _worktree_label(cwd):
+    path = cwd.rstrip("/") or "/"
+    if path == os.path.expanduser("~"):
+        return "~"
+    return os.path.basename(path) or path
+
+
+def _git_branch(cwd, cache):
+    """Branch name of cwd's repo, walking up to the first .git; None if none/detached."""
+    path = os.path.abspath(cwd)
+    if path in cache:
+        return cache[path]
+    branch = None
+    while True:
+        dotgit = os.path.join(path, ".git")
+        gitdir = None
+        if os.path.isdir(dotgit):
+            gitdir = dotgit
+        elif os.path.isfile(dotgit):
+            try:
+                with open(dotgit, encoding="utf-8", errors="replace") as fh:
+                    line = fh.readline().strip()
+            except OSError:
+                line = ""
+            if line.startswith("gitdir:"):
+                target = line[len("gitdir:"):].strip()
+                if target:
+                    gitdir = target if os.path.isabs(target) else os.path.join(path, target)
+        if gitdir:
+            try:
+                with open(os.path.join(gitdir, "HEAD"), encoding="utf-8", errors="replace") as fh:
+                    head = fh.readline().strip()
+            except OSError:
+                head = ""
+            prefix = "ref: refs/heads/"
+            if head.startswith(prefix):
+                branch = head[len(prefix):].strip() or None
+            break
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    cache[path] = branch
+    return branch
+
+
 def sidebar_assignments(registry, agents, _membership_filtered=False):
-    """Ordered (pane_id, tree_text, rank_text, has_tree_gap) for live panes.
+    """Ordered 7-tuples for live panes: (pane_id, tree_text, rank_text,
+    has_tree_gap, worktree, branch, tree_count).
+
+    `worktree` is the basename of the row's cwd (fallback foreground_cwd;
+    exact $HOME is `~`), `branch` the git branch of that cwd, and
+    `tree_count` the branch child counts (`\uf106 live / \uf107 total`)
+    on the pane carrying the branch line; each is None when absent.
 
     `agents` is a live row list (see build_tree) or a snapshot dict.
     Bare `Angel <ws>` roots (fallback `Angel` when synthesised); branches
@@ -490,10 +550,10 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     level adds 3 columns (`│  ` under a branch with another emitted
     sibling row below, else 3 spaces). Last-row determination uses only
     emitted rows. The live foreman leaf carries its branch line
-    (`├─ foreman-x [live/total]`); when the foreman is dead or unsafe, the
+    (`├─ foreman-x`); when the foreman is dead or unsafe, the
     first emittable live leaf carries the branch line before its own leaf
-    connector+label. Dead registry agents appear only in those counts,
-    never as assignments. Unassigned leaves whose workspace has a real
+    connector+label. Dead registry agents appear only in the counts
+    (never as assignments). Unassigned leaves whose workspace has a real
     Angel attach under that Angel as depth-1 leaves (no branch header);
     otherwise they stay under the fallback root. Space-leading text is
     prefixed with U+2060, then capped at 80 codepoints incl. the anchor.
@@ -507,12 +567,17 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
                   and (_membership_filtered or _is_agent_row(row))]
     roots = build_tree(registry, agents) or []
     pane_ws = {}
+    pane_cwds = {}
     for row in agents or []:
         pane = row.get("pane_id") if isinstance(row, dict) else None
-        if isinstance(pane, str) and pane not in pane_ws:
+        if not isinstance(pane, str):
+            continue
+        if pane not in pane_ws:
             ws = _row_ws(row)
             if ws:
                 pane_ws[pane] = ws
+        if pane not in pane_cwds and (cwd := _row_cwd(row)):
+            pane_cwds[pane] = cwd
     real_by_ws = {r.id[len("angel:"):]: r for r in roots if r.id.startswith("angel:")}
     attached = {}
     deferred = []
@@ -547,8 +612,9 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
 
     out = []
     seen = set()
+    counts = {}
 
-    def emit(pane_id, text, gap=False):
+    def emit(pane_id, text, gap=False, count=None):
         if not _safe_pane_id(pane_id) or pane_id in seen:
             return False
         seen.add(pane_id)
@@ -556,17 +622,19 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         if t[:1] == " ":
             t = "\u2060" + t
         out.append((pane_id, t[:80], gap))
+        if count is not None:
+            counts[pane_id] = count
         return True
 
     def emit_entry(entry, is_last):
         branch, live, foreman = entry
         conn = "\u2514" if is_last else "\u251c"
-        branch_prefix = (f"{conn}\u2500 {branch.label} "
-                         f"[{branch.live_children}/{branch.total_children}]")
+        branch_prefix = f"{conn}\u2500 {branch.label}"
+        count = f"\uf106 {branch.live_children} / \uf107 {branch.total_children}"
         seg = "   " if is_last else "\u2502  "
         anchor = None
         if foreman is not None and _safe_pane_id(foreman.pane_id) and foreman.pane_id not in seen:
-            emit(foreman.pane_id, branch_prefix)
+            emit(foreman.pane_id, branch_prefix, count=count)
         else:
             # Dead/unsafe foreman: anchor branch line on first emittable leaf.
             for leaf in live:
@@ -581,7 +649,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
                 continue
             leaf_conn = "\u2514" if leaf is last_rest else "\u251c"
             if leaf is anchor:
-                emit(leaf.pane_id, f"{branch_prefix} {leaf_conn}\u2500 {leaf.label}")
+                emit(leaf.pane_id, f"{branch_prefix} {leaf_conn}\u2500 {leaf.label}", count=count)
             else:
                 emit(leaf.pane_id, f"{seg}{leaf_conn}\u2500 {leaf.label}")
 
@@ -613,8 +681,15 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     if gap_panes:
         out = [(pane, text, pane in gap_panes) for pane, text, _gap in out]
     width = len(str(len(out)))
-    return [(pane, text, f"{i:0{width}d}", gap)
-            for i, (pane, text, gap) in enumerate(out)]
+    branch_cache = {}
+    rows = []
+    for i, (pane, text, gap) in enumerate(out):
+        cwd = pane_cwds.get(pane)
+        rows.append((pane, text, f"{i:0{width}d}", gap,
+                     _worktree_label(cwd) if cwd else None,
+                     _git_branch(cwd, branch_cache) if cwd else None,
+                     counts.get(pane)))
+    return rows
 
 
 def _char_width(ch):
@@ -1150,12 +1225,15 @@ def _sync():
             rows = [r for r in rows if r.get("pane_id") in agent_panes]
             membership_filtered = True
         live_panes = {r.get("pane_id") for r in rows if _valid_pane_id(r.get("pane_id"))}
-        for pane_id, tree_text, rank_text, has_gap in sidebar_assignments(
+        for pane_id, tree_text, rank_text, has_gap, worktree, branch, count in sidebar_assignments(
                 _registry(), rows, _membership_filtered=membership_filtered):
             if not _safe_pane_id(pane_id) or pane_id not in live_panes:
                 continue
             argv = ["pane", "report-metadata", pane_id, "--source", "agenttree",
                     "--token", f"tree={tree_text}", "--token", f"tree_rank={rank_text}"]
+            for name, val in (("worktree", worktree), ("branch", branch),
+                              ("tree_count", count)):
+                argv += ["--token", f"{name}={val}"] if val is not None else ["--clear-token", name]
             if has_gap:
                 argv += ["--token", "tree_gap=\u2060"]
             else:
