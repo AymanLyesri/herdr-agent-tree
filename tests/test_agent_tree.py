@@ -35,11 +35,12 @@ def sidebar(registry, agents, **kwargs):
 def sync_argv(rows):
     """Expected report-metadata argv for full sidebar_assignments rows."""
     out = []
-    for pane, text, rank, gap, worktree, branch, count in rows:
+    for pane, text, rank, gap, worktree, branch in rows:
         argv = ["pane", "report-metadata", pane, "--source", "agenttree",
                 "--token", f"tree={text}", "--token", f"tree_rank={rank}"]
-        for name, val in (("worktree", worktree), ("branch", branch), ("tree_count", count)):
+        for name, val in (("worktree", worktree), ("branch", branch)):
             argv += ["--token", f"{name}={val}"] if val is not None else ["--clear-token", name]
+        argv += ["--clear-token", "tree_count"]
         argv += ["--token", "tree_gap=\u2060"] if gap else ["--clear-token", "tree_gap"]
         out.append(argv)
     return out
@@ -1482,13 +1483,13 @@ class SidebarSyncTests(unittest.TestCase):
     def test_67_sidebar_multi_root_lines_ranks_counts(self):
         got = sidebar(self._reg(), self._rows())
         self.assertEqual(got, [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-alpha", "1", False),
-            ("w6:p3", "\u2060   \u2514\u2500 worker-alpha", "2", True),
-            ("w7:p1", "Angel w7", "3", False),
-            ("w7:p2", "\u2514\u2500 foreman-beta", "4", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "5", False),
-            ("w9:p9", "\u2060   \u2514\u2500 stranger-x", "6", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False),
+            ("w6:p3", "\u2060      ● └─ worker-alpha", "2", True),
+            ("w7:p1", "● Angel w7", "3", False),
+            ("w7:p2", "\u2060   ● └─ foreman-beta", "4", False),
+            ("w7:p3", "\u2060      ● └─ worker-beta", "5", False),
+            ("w9:p9", "\u2060   ● └─ stranger-x", "6", False),
         ])
         # lexical rank sort equals assignment order; dead agents nowhere
         self.assertEqual([p for p, _, _, _ in sorted(got, key=lambda t: t[2])],
@@ -1512,11 +1513,11 @@ class SidebarSyncTests(unittest.TestCase):
                 agent("foreman-zzz", "w6:p2", "blocked"), agent("worker-zzz", "w6:p5", "blocked")]
         got = sidebar(reg, rows)
         self.assertEqual(got, [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u251c\u2500 foreman-zzz", "1", False),
-            ("w6:p5", "\u2502  \u2514\u2500 worker-zzz", "2", False),
-            ("w6:p3", "\u2514\u2500 foreman-aaa", "3", False),
-            ("w6:p4", "\u2060   \u2514\u2500 worker-aaa", "4", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ✗ ├─ foreman-zzz", "1", False),
+            ("w6:p5", "\u2060     │✗ └─ worker-zzz", "2", False),
+            ("w6:p3", "\u2060   ○ └─ foreman-aaa", "3", False),
+            ("w6:p4", "\u2060      ○ └─ worker-aaa", "4", False),
         ])
         # controls stripped, 80-char cap, unsafe pane ids skipped
         long_name = "worker-" + "x" * 100
@@ -1547,10 +1548,10 @@ class SidebarSyncTests(unittest.TestCase):
         for argv in expected:
             self.assertNotIn("--ttl-ms", argv)
         # absent / unsafe panes skipped even if an assignment names them
-        fake_assignments = [("w6:p1", "Angel w6", "0", False, None, None, None),
-                            ("w9:pAbsent", "x", "1", False, None, None, None),
-                            ("-bad", "y", "2", False, None, None, None),
-                            (123, "z", "3", False, None, None, None)]
+        fake_assignments = [("w6:p1", "Angel w6", "0", False, None, None),
+                            ("w9:pAbsent", "x", "1", False, None, None),
+                            ("-bad", "y", "2", False, None, None),
+                            (123, "z", "3", False, None, None)]
         with mock.patch.object(at, "_snapshot", return_value=self._snapshot()), \
                 mock.patch.object(at, "_registry", return_value=self._reg()), \
                 mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
@@ -1629,7 +1630,10 @@ class SidebarSyncTests(unittest.TestCase):
 
     def test_71_readme_sidebar_config(self):
         readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
-        self.assertIn('[ui.sidebar.agents]\nrows = [["state_icon", { token = "$tree", fg = "#ebdbb2", bold = true }], ["$worktree", "$branch", "$tree_count"], ["$tree_gap"]]', readme)
+        self.assertIn('[ui.sidebar.agents]\nrows = [[{ token = "$tree", fg = "#ebdbb2", bold = true }], ["$worktree", "$branch"], ["$tree_gap"]]', readme)
+        self.assertNotIn('"$tree_count"', readme)
+        self.assertNotIn('["$worktree", "$branch", "$tree_count"]', readme)
+        self.assertNotIn("state_icon", readme)
         self.assertNotIn("rows = []", readme)
         self.assertNotIn("--ensure` | `tab.created`", readme)
         self.assertIn("├─", readme)
@@ -1653,14 +1657,12 @@ class SidebarSyncTests(unittest.TestCase):
                 agent("worker-delta-2", "w5:p3")]
         got = sidebar(reg, rows)
         self.assertEqual(got, [
-            ("w5:p1", "Angel w5", "0", False),
-            ("w5:p2", "\u2514\u2500 foreman-delta \u251c\u2500 worker-delta", "1", False),
-            ("w5:p3", "\u2060   \u2514\u2500 worker-delta-2", "2", False),
+            ("w5:p1", "● Angel w5", "0", False),
+            ("w5:p2", "\u2060   ● └─ foreman-delta ├─ worker-delta", "1", False),
+            ("w5:p3", "\u2060      ● └─ worker-delta-2", "2", False),
         ])
         texts = [t for _, t, _, _ in got]
         self.assertTrue(any("foreman-delta" in t and "worker-delta" in t for t in texts))
-        self.assertEqual(next(r[6] for r in at.sidebar_assignments(reg, rows)
-                               if r[0] == "w5:p2"), "\uf106 2 / \uf107 3")
         self.assertNotIn("scout-delta", " ".join(texts))  # dead: no assignment/label
         self.assertNotIn("\u2502   \u2514\u2500 worker-delta", texts)  # no phantom marker-only line
         # unsafe foreman likewise anchors on first emittable leaf, gets no assignment
@@ -1670,8 +1672,6 @@ class SidebarSyncTests(unittest.TestCase):
         self.assertEqual([p for p, _, _, _ in got2], ["w5:p1", "w5:p2", "w5:p3"])
         self.assertTrue(any("foreman-delta" in t and "worker-delta" in t
                             for _, t, _, _ in got2))
-        self.assertEqual(next(r[6] for r in at.sidebar_assignments(reg, rows2)
-                               if r[0] == "w5:p2"), "\uf106 2 / \uf107 3")
 
     def test_73_sidebar_rank_padding_12_rows(self):
         rows = [angel("w1")] + [agent(f"stranger-{i:02d}", f"w1:p{i + 2}") for i in range(11)]
@@ -1733,13 +1733,13 @@ class SidebarSyncTests(unittest.TestCase):
                  "workspace_id": "w9", "tab_id": "w9:t1"}
         rows = self._rows() + [plain]
         expected = [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-alpha", "1", False),
-            ("w6:p3", "\u2060   \u2514\u2500 worker-alpha", "2", True),
-            ("w7:p1", "Angel w7", "3", False),
-            ("w7:p2", "\u2514\u2500 foreman-beta", "4", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "5", False),
-            ("w9:p9", "\u2060   \u2514\u2500 stranger-x", "6", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False),
+            ("w6:p3", "\u2060      ● └─ worker-alpha", "2", True),
+            ("w7:p1", "● Angel w7", "3", False),
+            ("w7:p2", "\u2060   ● └─ foreman-beta", "4", False),
+            ("w7:p3", "\u2060      ● └─ worker-beta", "5", False),
+            ("w9:p9", "\u2060   ● └─ stranger-x", "6", False),
         ]
         self.assertEqual(sidebar(self._reg(), rows), expected)
         snapshot = {"panes": rows, "agents": self._rows()}
@@ -1920,7 +1920,7 @@ class SidebarSyncTests(unittest.TestCase):
             self.assertEqual(at._sync(), 0)
         self.assertEqual([c.args[0] for c in run.call_args_list], [
             ["pane", "report-metadata", "w6:pMarker", "--source", "agenttree",
-             "--token", "tree=\u2060   \u2514\u2500 w6:pMarker", "--token", "tree_rank=0",
+             "--token", "tree=\u2060   ? \u2514\u2500 w6:pMarker", "--token", "tree_rank=0",
              "--clear-token", "worktree", "--clear-token", "branch",
              "--clear-token", "tree_count", "--clear-token", "tree_gap"],
         ])
@@ -1992,6 +1992,7 @@ class SidebarSyncTests(unittest.TestCase):
                   agent("foreman-zzz", "w6:p2", "blocked"), agent("worker-zzz", "w6:p5", "blocked")]
         scenarios = [sidebar(self._reg(), self._rows()),
                      sidebar(reg68, rows68)]
+        glyphs = set(at.STATUS_ICON.values())
         for got in scenarios:
             texts = [t for _, t, _, _ in got]
             for text in texts:
@@ -2003,18 +2004,19 @@ class SidebarSyncTests(unittest.TestCase):
             for child in children:
                 body = child[1:] if child.startswith("\u2060") else child
                 stripped = body.lstrip(" ")
-                self.assertTrue(stripped.startswith(("\u251c", "\u2514", "\u2502")), child)
-                self.assertTrue("\u2514\u2500" in stripped or "\u251c\u2500" in stripped, child)
-            self.assertTrue(any(t.startswith(("\u251c\u2500", "\u2514\u2500")) for t in texts))
-            self.assertTrue(any(t.startswith(("\u251c\u2500 foreman", "\u2514\u2500 foreman")) for t in texts))
-        # bare roots; no rail at column 0 under the last root
+                pos = next(i for i, ch in enumerate(stripped) if ch in glyphs)
+                self.assertIn(stripped[pos + 2:pos + 4], ("\u251c\u2500", "\u2514\u2500"), child)
+                self.assertTrue(all(ch in glyphs or ch in " \u2502" for ch in stripped[:pos]), child)
+            self.assertTrue(any("\u251c\u2500" in t or "\u2514\u2500" in t for t in texts))
+            self.assertTrue(any("foreman" in t for t in texts))
+        # roots carry the glyph then the label; no rail at column 0 under the last root
         texts = [t for _, t, _, _ in scenarios[0]]
-        self.assertIn("Angel w6", texts)
-        self.assertIn("Angel w7", texts)
+        self.assertIn("\u25cf Angel w6", texts)
+        self.assertIn("\u25cf Angel w7", texts)
         self.assertFalse(any("\u2500 Angel" in t for t in texts))
-        last_block = texts[texts.index("Angel w7"):]
+        last_block = texts[texts.index("\u25cf Angel w7"):]
         self.assertFalse(any("\u2502" in t for t in last_block), last_block)
-        self.assertIn("\u2514\u2500 foreman-beta", texts)
+        self.assertTrue(any(t.endswith("\u2514\u2500 foreman-beta") for t in texts))
 
     def test_84_approved_fixture_exact(self):
         reg = {
@@ -2031,25 +2033,25 @@ class SidebarSyncTests(unittest.TestCase):
                 agent("foreman-question", "w9:p5")]
         got = sidebar(reg, rows)
         self.assertEqual(got, [
-            ("w6:p1", "Angel w6", "00", False),
-            ("w6:p2", "\u251c\u2500 foreman-alpha", "01", False),
-            ("w6:p3", "\u2502  \u251c\u2500 worker-alpha", "02", False),
-            ("w6:p4", "\u2502  \u2514\u2500 reviewer-alpha", "03", False),
-            ("w6:p5", "\u2514\u2500 foreman-beta", "04", False),
-            ("w6:p6", "\u2060   \u2514\u2500 worker-beta", "05", True),
-            ("w7:p1", "Angel w7", "06", False),
-            ("w7:p2", "\u2514\u2500 foreman-gamma", "07", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-gamma", "08", True),
-            ("w9:p1", "Angel w9", "09", False),
-            ("w9:p2", "\u251c\u2500 foreman-delta", "10", False),
-            ("w9:p3", "\u2502  \u251c\u2500 worker-delta", "11", False),
-            ("w9:p4", "\u2502  \u2514\u2500 reviewer-delta", "12", False),
-            ("w9:p5", "\u2514\u2500 foreman-question", "13", False),
+            ("w6:p1", "● Angel w6", "00", False),
+            ("w6:p2", "\u2060   ● ├─ foreman-alpha", "01", False),
+            ("w6:p3", "\u2060     │● ├─ worker-alpha", "02", False),
+            ("w6:p4", "\u2060     │● └─ reviewer-alpha", "03", False),
+            ("w6:p5", "\u2060   ● └─ foreman-beta", "04", False),
+            ("w6:p6", "\u2060      ● └─ worker-beta", "05", True),
+            ("w7:p1", "● Angel w7", "06", False),
+            ("w7:p2", "\u2060   ● └─ foreman-gamma", "07", False),
+            ("w7:p3", "\u2060      ● └─ worker-gamma", "08", True),
+            ("w9:p1", "● Angel w9", "09", False),
+            ("w9:p2", "\u2060   ● ├─ foreman-delta", "10", False),
+            ("w9:p3", "\u2060     │● ├─ worker-delta", "11", False),
+            ("w9:p4", "\u2060     │● └─ reviewer-delta", "12", False),
+            ("w9:p5", "\u2060   ● └─ foreman-question", "13", False),
         ])
         self.assertEqual([r for _, _, r, _ in got], [f"{i:02d}" for i in range(14)])
         texts = [t for _, t, _, _ in got]
-        start = texts.index("Angel w7")
-        end = texts.index("Angel w9")
+        start = texts.index("● Angel w7")
+        end = texts.index("● Angel w9")
         self.assertFalse(any("\u2502" in t for t in texts[start:end]), texts[start:end])
         self.assertNotIn("\u2502", next(t for t in texts if "foreman-question" in t))
         self.assertNotIn("\u2502", next(t for t in texts if "worker-beta" in t))
@@ -2094,13 +2096,13 @@ class SidebarSyncTests(unittest.TestCase):
         rows = [agent("foreman-x", "w1:p1"), agent("worker-x", "w1:p2"), agent("worker-x2", "-bad:p2")]
         got = sidebar(reg, rows)
         self.assertEqual(got, [
-            ("w1:p1", "\u2514\u2500 foreman-x", "0", False),
-            ("w1:p2", "\u2060   \u2514\u2500 worker-x", "1", False),
+            ("w1:p1", "\u2060   ● └─ foreman-x", "0", False),
+            ("w1:p2", "\u2060      ● └─ worker-x", "1", False),
         ])
         self.assertFalse(any("\u251c" in t for _, t, _, _ in got))
         rows2 = [agent(None, "w2:p9", "idle", "Shell\x1bTitle")]
         got2 = sidebar({}, rows2)
-        self.assertEqual(got2, [("w2:p9", "\u2060   \u2514\u2500 w2:p9 ShellTitle", "0", False)])
+        self.assertEqual(got2, [("w2:p9", "\u2060   ○ └─ w2:p9 ShellTitle", "0", False)])
         self.assertFalse(got2[0][1].startswith(" "))
 
     def test_98_gap_on_last_child_of_nonlast_tree(self):
@@ -2111,23 +2113,23 @@ class SidebarSyncTests(unittest.TestCase):
         rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3"), agent("reviewer-alpha", "w6:p4"),
                 angel("w7"), agent("foreman-beta", "w7:p2"), agent("worker-beta", "w7:p3")]
         self.assertEqual(sidebar(reg, rows), [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-alpha", "1", False),
-            ("w6:p3", "\u2060   \u251c\u2500 worker-alpha", "2", False),
-            ("w6:p4", "\u2060   \u2514\u2500 reviewer-alpha", "3", True),
-            ("w7:p1", "Angel w7", "4", False),
-            ("w7:p2", "\u2514\u2500 foreman-beta", "5", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "6", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False),
+            ("w6:p3", "\u2060      ● ├─ worker-alpha", "2", False),
+            ("w6:p4", "\u2060      ● └─ reviewer-alpha", "3", True),
+            ("w7:p1", "● Angel w7", "4", False),
+            ("w7:p2", "\u2060   ● └─ foreman-beta", "5", False),
+            ("w7:p3", "\u2060      ● └─ worker-beta", "6", False),
         ])
 
     def test_99_gap_on_root_of_rootonly_nonlast_tree(self):
         reg = {"beta": record("working", {"foreman-beta": {"role": "foreman"}, "worker-beta": {"role": "worker"}})}
         rows = [angel("w6"), angel("w7"), agent("foreman-beta", "w7:p2"), agent("worker-beta", "w7:p3")]
         self.assertEqual(sidebar(reg, rows), [
-            ("w6:p1", "Angel w6", "0", True),
-            ("w7:p1", "Angel w7", "1", False),
-            ("w7:p2", "\u2514\u2500 foreman-beta", "2", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "3", False),
+            ("w6:p1", "● Angel w6", "0", True),
+            ("w7:p1", "● Angel w7", "1", False),
+            ("w7:p2", "\u2060   ● └─ foreman-beta", "2", False),
+            ("w7:p3", "\u2060      ● └─ worker-beta", "3", False),
         ])
 
     def test_100_gap_three_root_mixed(self):
@@ -2138,13 +2140,13 @@ class SidebarSyncTests(unittest.TestCase):
         rows = [angel("w6"), angel("w7"), agent("foreman-beta", "w7:p2"), agent("worker-beta", "w7:p3"),
                 angel("w8"), agent("foreman-gamma", "w8:p2"), agent("worker-gamma", "w8:p3")]
         self.assertEqual(sidebar(reg, rows), [
-            ("w6:p1", "Angel w6", "0", True),
-            ("w7:p1", "Angel w7", "1", False),
-            ("w7:p2", "\u2514\u2500 foreman-beta", "2", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-beta", "3", True),
-            ("w8:p1", "Angel w8", "4", False),
-            ("w8:p2", "\u2514\u2500 foreman-gamma", "5", False),
-            ("w8:p3", "\u2060   \u2514\u2500 worker-gamma", "6", False),
+            ("w6:p1", "● Angel w6", "0", True),
+            ("w7:p1", "● Angel w7", "1", False),
+            ("w7:p2", "\u2060   ● └─ foreman-beta", "2", False),
+            ("w7:p3", "\u2060      ● └─ worker-beta", "3", True),
+            ("w8:p1", "● Angel w8", "4", False),
+            ("w8:p2", "\u2060   ● └─ foreman-gamma", "5", False),
+            ("w8:p3", "\u2060      ● └─ worker-gamma", "6", False),
         ])
 
     def test_101_gap_failed_emit_edges(self):
@@ -2152,18 +2154,18 @@ class SidebarSyncTests(unittest.TestCase):
         reg = {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}, "worker-alpha": {"role": "worker"}, "reviewer-alpha": {"role": "reviewer"}})}
         rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3"), agent("reviewer-alpha", "-bad:p4"), angel("w7")]
         self.assertEqual(sidebar(reg, rows), [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-alpha", "1", False),
-            ("w6:p3", "\u2060   \u2514\u2500 worker-alpha", "2", True),
-            ("w7:p1", "Angel w7", "3", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False),
+            ("w6:p3", "\u2060      ● └─ worker-alpha", "2", True),
+            ("w7:p1", "● Angel w7", "3", False),
         ])
         # Trailing root emits nothing (unsafe pane, no children): no dangling gap.
         reg2 = {"beta": record("working", {"foreman-beta": {"role": "foreman"}, "worker-beta": {"role": "worker"}})}
         rows2 = [angel("w6"), agent("foreman-beta", "w6:p2"), agent("worker-beta", "w6:p3"), angel("w7", pane="-bad:p1")]
         self.assertEqual(sidebar(reg2, rows2), [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-beta", "1", False),
-            ("w6:p3", "\u2060   \u2514\u2500 worker-beta", "2", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-beta", "1", False),
+            ("w6:p3", "\u2060      ● └─ worker-beta", "2", False),
         ])
 
     def test_102_branch_counts_children_only(self):
@@ -2176,8 +2178,8 @@ class SidebarSyncTests(unittest.TestCase):
         branch = at.build_tree(reg, rows)[0].children[0]
         self.assertEqual((branch.live_children, branch.total_children), (0, 1))
         self.assertEqual(sidebar(reg, rows), [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-alpha", "1", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False),
         ])
         # duplicate same-label foreman rows: only one own-foreman leaf is excluded
         rows = [angel("w6"), agent("foreman-alpha", "w6:p2"),
@@ -2211,11 +2213,11 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertIn(branch.id, at.toggle_fold(set(), branch.id))
         self.assertNotIn("unassigned", branch_ids(roots))
         self.assertEqual(sidebar({}, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 foreman-sidepanelv5", "1", False),
-            ("w7:p3", "\u2060   \u251c\u2500 worker-sidepanelv5", "2", False),
-            ("w7:p4", "\u2060   \u251c\u2500 reviewer-sidepanelv5", "3", False),
-            ("w7:p5", "\u2060   \u2514\u2500 scout-sidepanelv5", "4", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ foreman-sidepanelv5", "1", False),
+            ("w7:p3", "\u2060      ● ├─ worker-sidepanelv5", "2", False),
+            ("w7:p4", "\u2060      ● ├─ reviewer-sidepanelv5", "3", False),
+            ("w7:p5", "\u2060      ● └─ scout-sidepanelv5", "4", False),
         ])
 
     def test_90_sliced_digit_slug_group(self):
@@ -2229,9 +2231,9 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertEqual([l.label for l in branch.children],
                          ["foreman-sidepanelv5", "worker-sidepanelv5-2"])
         self.assertEqual(sidebar({}, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 foreman-sidepanelv5", "1", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-sidepanelv5-2", "2", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ foreman-sidepanelv5", "1", False),
+            ("w7:p3", "\u2060      ● └─ worker-sidepanelv5-2", "2", False),
         ])
         # repeated slice components collapse to the base slug
         roots2 = at.build_tree({}, [angel("w7"),
@@ -2251,9 +2253,9 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertEqual(branch.label, "foo")
         self.assertEqual((branch.live_children, branch.total_children), (2, 2))
         self.assertEqual(sidebar({}, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 foo \u251c\u2500 worker-foo", "1", False),
-            ("w7:p3", "\u2060   \u2514\u2500 scout-foo", "2", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ foo ├─ worker-foo", "1", False),
+            ("w7:p3", "\u2060      ● └─ scout-foo", "2", False),
         ])
 
     def test_92_cross_workspace_not_merged(self):
@@ -2270,12 +2272,12 @@ class SyntheticGroupTests(unittest.TestCase):
             for leaf in branch.children:
                 self.assertEqual(leaf.branch_id, branch.id)
         self.assertEqual(sidebar({}, rows), [
-            ("w6:p1", "Angel w6", "0", False),
-            ("w6:p2", "\u2514\u2500 foreman-foo", "1", False),
-            ("w6:p3", "\u2060   \u2514\u2500 worker-foo", "2", True),
-            ("w7:p1", "Angel w7", "3", False),
-            ("w7:p3", "\u2514\u2500 foo \u251c\u2500 reviewer-foo", "4", False),
-            ("w7:p2", "\u2060   \u2514\u2500 scout-foo", "5", False),
+            ("w6:p1", "● Angel w6", "0", False),
+            ("w6:p2", "\u2060   ● └─ foreman-foo", "1", False),
+            ("w6:p3", "\u2060      ● └─ worker-foo", "2", True),
+            ("w7:p1", "● Angel w7", "3", False),
+            ("w7:p3", "\u2060   ● └─ foo ├─ reviewer-foo", "4", False),
+            ("w7:p2", "\u2060      ● └─ scout-foo", "5", False),
         ])
 
     def test_93_dead_counts_coexist_with_synthetic(self):
@@ -2299,13 +2301,13 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertEqual(synth.label, "foreman-gamma")
         self.assertEqual((synth.live_children, synth.total_children), (3, 3))
         self.assertEqual(sidebar(reg, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u251c\u2500 foreman-alpha", "1", False),
-            ("w7:p3", "\u2502  \u2514\u2500 worker-alpha", "2", False),
-            ("w7:p4", "\u2514\u2500 foreman-gamma", "3", False),
-            ("w7:p5", "\u2060   \u251c\u2500 worker-gamma", "4", False),
-            ("w7:p6", "\u2060   \u251c\u2500 reviewer-gamma", "5", False),
-            ("w7:p7", "\u2060   \u2514\u2500 scout-gamma", "6", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● ├─ foreman-alpha", "1", False),
+            ("w7:p3", "\u2060     │● └─ worker-alpha", "2", False),
+            ("w7:p4", "\u2060   ● └─ foreman-gamma", "3", False),
+            ("w7:p5", "\u2060      ● ├─ worker-gamma", "4", False),
+            ("w7:p6", "\u2060      ● ├─ reviewer-gamma", "5", False),
+            ("w7:p7", "\u2060      ● └─ scout-gamma", "6", False),
         ])
 
     def test_94_paneless_pair_no_synthetic_branch(self):
@@ -2324,7 +2326,7 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertTrue(all(l.branch_id == "unassigned"
                             for l in unassigned[0].children))
         self.assertEqual(sidebar({}, rows),
-                         [("w7:p1", "Angel w7", "0", False)])
+                         [("w7:p1", "● Angel w7", "0", False)])
 
     def test_95_paneless_excluded_from_synthetic_branch(self):
         def paneless(name):
@@ -2347,9 +2349,9 @@ class SyntheticGroupTests(unittest.TestCase):
         self.assertEqual(stray[0].branch_id, "unassigned")
         self.assertIsNone(stray[0].pane_id)
         self.assertEqual(sidebar({}, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 foreman-foo", "1", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-foo", "2", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ foreman-foo", "1", False),
+            ("w7:p3", "\u2060      ● └─ worker-foo", "2", False),
         ])
 
     def test_96_slug_without_family_synthetic_group(self):
@@ -2368,9 +2370,9 @@ class SyntheticGroupTests(unittest.TestCase):
             self.assertEqual(leaf.branch_id, branch.id)
         self.assertIn(branch.id, at.toggle_fold(set(), branch.id))
         self.assertEqual(sidebar(reg, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 foreman-build", "1", False),
-            ("w7:p3", "\u2060   \u2514\u2500 worker-build", "2", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ foreman-build", "1", False),
+            ("w7:p3", "\u2060      ● └─ worker-build", "2", False),
         ])
 
     def test_97_digit_suffix_shares_base_branch(self):
@@ -2388,16 +2390,16 @@ class SyntheticGroupTests(unittest.TestCase):
         for leaf in branch.children:
             self.assertEqual(leaf.branch_id, branch.id)
         self.assertEqual(sidebar({}, rows), [
-            ("w7:p1", "Angel w7", "0", False),
-            ("w7:p2", "\u2514\u2500 build \u251c\u2500 worker-build", "1", False),
-            ("w7:p4", "\u2060   \u251c\u2500 worker-build-2", "2", False),
-            ("w7:p3", "\u2060   \u251c\u2500 scout-build", "3", False),
-            ("w7:p5", "\u2060   \u2514\u2500 scout-build-2", "4", False),
+            ("w7:p1", "● Angel w7", "0", False),
+            ("w7:p2", "\u2060   ● └─ build ├─ worker-build", "1", False),
+            ("w7:p4", "\u2060      ● ├─ worker-build-2", "2", False),
+            ("w7:p3", "\u2060      ● ├─ scout-build", "3", False),
+            ("w7:p5", "\u2060      ● └─ scout-build-2", "4", False),
         ])
 
 
 class SidebarTokenTests(unittest.TestCase):
-    """Row-2 metadata tokens: worktree, branch, tree_count."""
+    """Two-line tree geometry: title token, detail (worktree) token, branch."""
 
     def _repo(self, base, branch="main", name="repo"):
         path = Path(base) / name
@@ -2418,14 +2420,142 @@ class SidebarTokenTests(unittest.TestCase):
     def _tail(self, registry, rows):
         return {row[0]: row[4:] for row in at.sidebar_assignments(registry, rows)}
 
+    @staticmethod
+    def _detail(depth, rails, worktree):
+        """Detail token: 6+3d prefix (rails by prefix index), U+2060 anchored."""
+        prefix = [" "] * (6 + 3 * depth)
+        for index, char in rails.items():
+            prefix[index] = char
+        return "\u2060" + "".join(prefix) + worktree
+
+    def test_shape_is_six_tuples_without_tree_count(self):
+        rows = [angel("w6"), agent("foreman-alpha", "w6:p2")]
+        got = at.sidebar_assignments({}, rows)
+        self.assertTrue(got)
+        for row in got:
+            self.assertEqual(len(row), 6)
+
     def test_tree_text_has_no_counts(self):
         reg = {"alpha": record("working", {"foreman-alpha": {"role": "foreman"},
                                           "worker-alpha": {"role": "worker"},
                                           "scout-alpha": {"role": "scout"}})}
         rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3")]
-        for _, text, _, _, _, _, _ in at.sidebar_assignments(reg, rows):
+        for _, text, _, _, _, _ in at.sidebar_assignments(reg, rows):
             self.assertNotIn("[", text)
             self.assertNotIn("/", text)
+
+    def test_golden_two_line_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td, "master")
+            reg = {"alpha": record("working", {
+                "foreman-alpha": {"role": "foreman"},
+                "worker-alpha": {"role": "worker"},
+                "worker-alpha-2": {"role": "worker"}})}
+            rows = [angel("w6"),
+                    agent("foreman-alpha", "w6:p2", cwd=str(repo)),
+                    agent("worker-alpha", "w6:p3", cwd=str(repo)),
+                    agent("worker-alpha-2", "w6:p4", cwd=str(repo))]
+            rows[0]["cwd"] = str(repo)
+            with mock.patch.dict(os.environ, {"HOME": str(repo)}):
+                got = at.sidebar_assignments(reg, rows)
+            self.assertEqual(got, [
+                ("w6:p1", "● Angel w6", "0", False,
+                 "\u2060   │  ~", "master"),
+                ("w6:p2", "\u2060   ● └─ foreman-alpha", "1", False,
+                 "\u2060      │  ~", "master"),
+                ("w6:p3", "\u2060      ● ├─ worker-alpha", "2", False,
+                 "\u2060      │     ~", "master"),
+                ("w6:p4", "\u2060      ● └─ worker-alpha-2", "3", False,
+                 "\u2060            ~", "master"),
+            ])
+            # herdr composes two rows per agent: row 0 is a 1-space indent
+            # plus the title token, row 1 a 3-space indent plus the tokens
+            # joined by " · ".
+            rendered = []
+            for _, title, _, _, detail, branch in got:
+                rendered.append(" " + title)
+                rendered.append("   " + " · ".join(t for t in (detail, branch) if t is not None))
+            self.assertEqual(rendered, [
+                " ● Angel w6",
+                "   \u2060   │  ~ · master",
+                " \u2060   ● └─ foreman-alpha",
+                "   \u2060      │  ~ · master",
+                " \u2060      ● ├─ worker-alpha",
+                "   \u2060      │     ~ · master",
+                " \u2060      ● └─ worker-alpha-2",
+                "   \u2060            ~ · master",
+            ])
+
+    def test_ancestor_rails_when_branch_not_last(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td)
+            reg = {"aaa": record("working", {"foreman-aaa": {"role": "foreman"},
+                                            "worker-aaa": {"role": "worker"}}),
+                   "zzz": record("working", {"foreman-zzz": {"role": "foreman"}})}
+            rows = [angel("w6"), agent("foreman-aaa", "w6:p2"),
+                    agent("worker-aaa", "w6:p3", cwd=str(repo)),
+                    agent("foreman-zzz", "w6:p4")]
+            got = {r[0]: r for r in at.sidebar_assignments(reg, rows)}
+            # aaa is not the last branch: its child keeps the ancestor rail
+            # in both lines (title prefix 5, detail prefix 3).
+            self.assertEqual(got["w6:p3"][1], "\u2060     │● └─ worker-aaa")
+            self.assertEqual(got["w6:p3"][4], self._detail(2, {3: "│"}, "repo"))
+
+    def test_dead_foreman_anchor_uses_depth_one_geometry(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td)
+            reg = {"delta": record("working", {"foreman-delta": {"role": "foreman"},
+                                              "worker-delta": {"role": "worker"},
+                                              "worker-delta-2": {"role": "worker"}})}
+            rows = [angel("w6"), agent("worker-delta", "w6:p2", cwd=str(repo)),
+                    agent("worker-delta-2", "w6:p3", cwd=str(repo))]
+            got = {r[0]: r for r in at.sidebar_assignments(reg, rows)}
+            self.assertEqual(got["w6:p2"][1],
+                             "\u2060   ● └─ foreman-delta ├─ worker-delta")
+            # depth-1 detail: children rail at prefix 6 for the remaining leaf.
+            self.assertEqual(got["w6:p2"][4], self._detail(1, {6: "│"}, "repo"))
+            self.assertEqual(got["w6:p3"][1], "\u2060      ● └─ worker-delta-2")
+            self.assertEqual(got["w6:p3"][4], self._detail(2, {}, "repo"))
+
+    def test_dead_foreman_anchor_single_leaf_has_no_children_rail(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._repo(td)
+            reg = {"delta": record("working", {"foreman-delta": {"role": "foreman"},
+                                              "worker-delta": {"role": "worker"}})}
+            rows = [angel("w6"), agent("worker-delta", "w6:p2", cwd=str(repo))]
+            got = {r[0]: r for r in at.sidebar_assignments(reg, rows)}
+            self.assertEqual(got["w6:p2"][1],
+                             "\u2060   ● └─ foreman-delta └─ worker-delta")
+            # no remaining depth-2 child: no children rail on the anchor row.
+            self.assertEqual(got["w6:p2"][4], self._detail(1, {}, "repo"))
+
+    def test_detail_token_capped_at_80_with_anchor(self):
+        with tempfile.TemporaryDirectory() as td:
+            name = "d" * 100
+            path = Path(td) / name
+            path.mkdir()
+            rows = [angel("w6"), agent("foreman-a", "w6:p2", cwd=str(path))]
+            got = {r[0]: r for r in at.sidebar_assignments({}, rows)}
+            detail = got["w6:p2"][4]
+            self.assertEqual(detail, "\u2060" + " " * 9 + "d" * 70)
+            self.assertEqual(len(detail), 80)  # includes the U+2060 anchor
+            self.assertGreater(len(self._detail(1, {}, name)), 80)  # cap is load-bearing
+
+    def test_branch_anchor_attached_and_fallback_titles(self):
+        # foo is a synthetic branch with one leaf; stranger-x attaches to the
+        # w7 Angel and stray-y defers to the paneless fallback root.
+        rows = [angel("w7"),
+                agent("foreman-foo", "w7:p2"), agent("worker-foo", "w7:p3"),
+                agent("stranger-x", "w7:p4"), agent("stray-y", "w8:p9")]
+        got = {row[0]: row for row in at.sidebar_assignments({}, rows)}
+        self.assertEqual(got["w7:p2"],
+                         ("w7:p2", "\u2060   ● ├─ foreman-foo", "1", False, None, None))
+        self.assertEqual(got["w7:p3"],
+                         ("w7:p3", "\u2060     │● └─ worker-foo", "2", False, None, None))
+        self.assertEqual(got["w7:p4"],
+                         ("w7:p4", "\u2060   ● └─ stranger-x", "3", False, None, None))
+        self.assertEqual(got["w8:p9"],
+                         ("w8:p9", "\u2060   ● └─ stray-y", "4", False, None, None))
 
     def test_worktree_basename_home_and_foreground_fallback(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2436,14 +2566,14 @@ class SidebarTokenTests(unittest.TestCase):
                     agent("scout-alpha", "w6:p4")]
             rows[-1]["foreground_cwd"] = str(repo)
             tail = self._tail({}, rows)
-            self.assertEqual(tail["w6:p2"][:2], ("repo", "main"))
-            self.assertEqual(tail["w6:p3"][:2], ("repo", "main"))  # trailing slash
-            self.assertEqual(tail["w6:p4"][:2], ("repo", "main"))  # foreground_cwd
-            self.assertEqual(tail["w6:p1"][:2], (None, None))  # no cwd: absent
+            for pane in ("w6:p2", "w6:p3", "w6:p4"):
+                self.assertTrue(tail[pane][0].endswith("repo"), tail[pane])
+                self.assertEqual(tail[pane][1], "main")
+            self.assertEqual(tail["w6:p1"], (None, None))  # no cwd: absent
             with mock.patch.dict(os.environ, {"HOME": td}):
                 home = self._tail({}, [angel("w6"),
                                        agent("foreman-alpha", "w6:p2", cwd=td)])
-            self.assertEqual(home["w6:p2"][0], "~")
+            self.assertTrue(home["w6:p2"][0].endswith("~"))
 
     def test_branch_from_git_dir_file_absent_cases(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2464,30 +2594,15 @@ class SidebarTokenTests(unittest.TestCase):
             self.assertIsNone(tail["w6:p4"][1])  # no repo
             self.assertIsNone(tail["w6:p5"][1])  # detached HEAD
 
-    def test_tree_count_only_on_branch_line_pane(self):
-        reg = {"alpha": record("working", {"foreman-alpha": {"role": "foreman"},
-                                          "worker-alpha": {"role": "worker"},
-                                          "scout-alpha": {"role": "scout"}})}
-        rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3")]
-        tail = self._tail(reg, rows)
-        self.assertEqual(tail["w6:p2"][2], "\uf106 1 / \uf107 2")
-        self.assertIsNone(tail["w6:p1"][2])
-        self.assertIsNone(tail["w6:p3"][2])
-
-    def test_tree_count_absent_on_leaf_assignments(self):
-        # synthetic branch line carries the count; its leaf, the attached
-        # unassigned leaf and the fallback-root leaf carry none.
-        rows = [angel("w7"),
-                agent("foreman-foo", "w7:p2"), agent("worker-foo", "w7:p3"),
-                agent("stranger-x", "w7:p4"), agent("stray-y", "w8:p9")]
-        got = {row[0]: row for row in at.sidebar_assignments({}, rows)}
-        self.assertEqual(got["w7:p2"],
-                         ("w7:p2", "\u251c\u2500 foreman-foo", "1", False,
-                          None, None, "\uf106 1 / \uf107 1"))
-        self.assertEqual(got["w7:p4"],
-                         ("w7:p4", "\u2514\u2500 stranger-x", "3", False, None, None, None))
-        for pane in ("w7:p1", "w7:p3", "w8:p9"):
-            self.assertIsNone(got[pane][6], pane)
+    def test_absent_cwd_keeps_detail_token_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            plain = Path(td) / "plain"
+            plain.mkdir()
+            got = self._tail({}, [angel("w6"), agent("foreman-a", "w6:p2")])
+            self.assertEqual(got["w6:p2"], (None, None))
+            got = self._tail({}, [angel("w6"),
+                                  agent("foreman-a", "w6:p2", cwd=str(plain))])
+            self.assertEqual(got["w6:p2"], (self._detail(1, {}, "plain"), None))
 
     def test_sync_tokens_present_and_cleared(self):
         def meta(argv):
@@ -2514,15 +2629,20 @@ class SidebarTokenTests(unittest.TestCase):
                     mock.patch.object(at, "_run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
                 self.assertEqual(at._sync(), 0)
             by_pane = {argv[2]: meta(argv) for argv in (c.args[0] for c in run.call_args_list)}
-        self.assertEqual(by_pane["w6:p2"], {"tree": "\u2514\u2500 foreman-alpha",
-                                             "tree_rank": "1", "worktree": "repo",
+        self.assertEqual(by_pane["w6:p2"], {"tree": "\u2060   ● └─ foreman-alpha",
+                                             "tree_rank": "1",
+                                             "worktree": self._detail(1, {6: "│"}, "repo"),
                                              "branch": "main",
-                                             "tree_count": "\uf106 1 / \uf107 1",
+                                             "tree_count": None,
                                              "tree_gap": None})
-        self.assertEqual(by_pane["w6:p3"], {"tree": "\u2060   \u2514\u2500 worker-alpha",
+        self.assertEqual(by_pane["w6:p3"], {"tree": "\u2060      ● └─ worker-alpha",
                                              "tree_rank": "2", "worktree": None,
                                              "branch": None, "tree_count": None,
                                              "tree_gap": None})
+        # --clear-token tree_count is sent for every assigned pane.
+        for pane, values in by_pane.items():
+            self.assertIn("tree_count", values, pane)
+            self.assertIsNone(values["tree_count"], pane)
 
 
 if __name__ == "__main__":
