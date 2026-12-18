@@ -36,8 +36,12 @@ docks a pane, and no startup/event hook docks anything. Their code stays in
 docked layout was probed; it is history, not current behaviour).
 
 State for the legacy UI lives in `$HERDR_PLUGIN_STATE_DIR/state.json`;
-`--sync` reads the live snapshot and the read-only angel registry, plus
-that state file's registered `tree_panes` only (the sync process's own/
+state registries are read-only: `--sync` reads the live snapshot plus the
+per-workspace state roots (each root's `tasks.json`: `$ORDO_PI_TMP` when
+set, else `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`, and
+the live `~/.local/state/angel/tasks.json` only when no state root
+exists), plus that state file's registered `tree_panes` only (the sync
+process's own/
 focused pane, `HERDR_PANE_ID`, is never excluded from sidebar sync, so a
 focused agent pane still syncs). Legacy UI paths still exclude
 `HERDR_PANE_ID` plus `tree_panes`.
@@ -57,8 +61,14 @@ status glyph rides in `$tree` and so renders in its title style.
 
 `--sync` (startup, events, `agenttree.sync` action) then:
 
-1. Builds the tree from the registry (`~/.local/state/angel/tasks.json`,
-   read-only) plus the live snapshot, and produces one
+1. Builds the tree from the registry of each workspace's state root
+   (`tasks.json`, read-only: `$ORDO_PI_TMP` when set, else
+   `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`; workspace
+   from `HERDR_WORKSPACE_ID`, then the pane-id prefix, then `unscoped`; a
+   live row's workspace selects that workspace's registry, so the same
+   slug in two roots stays separate; there is no registry write, and the
+   single live registry is only the fallback when no valid state root
+   exists) plus the live snapshot, and produces one
    `(pane_id, tree_text, tree_rank, has_tree_gap, worktree, branch)`
    assignment per live agent pane, the Angel roots first by workspace, then each root's
    foreman branches and their live leaves in tree encounter order
@@ -160,10 +170,14 @@ subscribing would be a needless storm of redundant syncs.
   legacy fallback `Angel` root appears only for zero-Angel trees and for
   orphans/strays (families joined to no Angel workspace, plus `Unassigned`
   rows); other unnamed panes are ordinary leaves under the fallback.
-- Spine: registry (`~/.local/state/angel/tasks.json`, derived from the home
-  directory so the declared macOS platform reads the same path, read-only) records in
-  stages `planning`/`working`/`review`, joined to live snapshot rows by exact
-  agent `name` only. Slug resolution is registry-membership first (longest slug
+- Spine: each workspace's state-root registry (read-only: `$ORDO_PI_TMP`
+  when set, else `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`;
+  the live `~/.local/state/angel/tasks.json`, derived from the home
+  directory so the declared macOS platform reads the same path, only when
+  no state root exists) records in stages `planning`/`working`/`review`,
+  joined per workspace root to live snapshot rows by exact agent `name`
+  only (the same slug in two roots stays separate). Slug resolution is
+  registry-membership first (longest slug
   wins), then a role-prefix parse fallback, so sliced workers and digit-ending
   slugs stay with their family. Unregistered role-prefixed live agents sharing
   a parsed slug within a workspace form an implicit family branch (live members
@@ -174,8 +188,8 @@ subscribing would be a needless storm of redundant syncs.
   (registry-known slugs unaffected because resolve_slug matches first).
 - Registry agents with no live pane are dead `?` leaves under their family,
   counted only in the footer `dead`. Live orphans/strangers/unnamed panes go to
-  one jumpable `Unassigned` branch — every live pane and every live-registry
-  agent appears exactly once.
+  one jumpable `Unassigned` branch — every live pane and every registry
+  agent appears exactly once in its workspace root.
 - Status icons: blocked `✗`, working `●`, done `✓`, idle `○`, unknown/dead `?`.
   Order: blocked > working > done > idle > unknown; branches by aggregate rank
   then label. Branches show `[live/total]` child counts (the branch's own
