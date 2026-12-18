@@ -6,6 +6,7 @@ import copy
 import fcntl
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -32,10 +33,16 @@ STATUS_ICON = {"blocked": "✗", "working": "●", "done": "✓", "idle": "○",
 RANK_STATUS = {rank: status for status, rank in STATUS_RANK.items()}
 
 REGISTRY_PATH = str(Path.home() / ".local" / "state" / "angel" / "tasks.json")
+STATE_TREES_DIR = "/tmp/opencode/ordopi-state/trees"
 HEARTBEAT_SECONDS = 8.0
 HEARTBEAT_TTL_MS = 20000
 MIN_TAB_WIDTH = 84
 TREE_TARGET_WIDTH = 29  # columns; probe-measured resize target (see _dock_tree_left)
+
+
+@dataclass
+class RegistrySet:
+    by_ws: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -199,10 +206,21 @@ def _row_ws(row):
     return None
 
 
+def _ws_key(ws):
+    """Normalized workspace key: same sanitizer as orq's state tree key."""
+    key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(ws or "")).strip("._-")
+    return key or "unscoped"
+
+
 def build_tree(registry, agents):
-    registry = registry if isinstance(registry, dict) else {}
-    live_index = build_live_index(registry)
-    live_names = {slug: set(names) for slug, names in live_index.items()}
+    scoped = isinstance(registry, RegistrySet)
+    sources = registry.by_ws if scoped else {None: registry if isinstance(registry, dict) else {}}
+    live_index = {scope: build_live_index(reg) for scope, reg in sources.items()}
+    live_names = {scope: {slug: set(names) for slug, names in index.items()}
+                  for scope, index in live_index.items()}
+
+    def scope_of(row):
+        return _ws_key(_row_ws(row)) if scoped else None
 
     angel_rows = {}
     name_to_row = {}
@@ -220,18 +238,30 @@ def build_tree(registry, agents):
     angel_panes = {r.get("pane_id") for r in angel_rows.values()}
 
     families = {}
-    for slug in sorted(live_index):
-        agents_map = live_index[slug]
-        if not agents_map:
-            continue
-        foremen = sorted(n for n, r in agents_map.items() if r == "foreman")
-        families[slug] = {"label": _strip_controls(foremen[0] if foremen else slug), "leaves": []}
+    for scope in sorted(sources, key=lambda key: key or ""):
+        index = live_index[scope]
+        for slug in sorted(index):
+            agents_map = index[slug]
+            if not agents_map:
+                continue
+            foremen = sorted(n for n, r in agents_map.items() if r == "foreman")
+            families[(scope, slug)] = {
+                "label": _strip_controls(foremen[0] if foremen else slug), "leaves": []}
+    slug_counts = {}
+    for _scope, slug in families:
+        slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+    def family_branch_id(scope, slug):
+        if not scoped or slug_counts.get(slug, 0) <= 1:
+            return f"slug:{slug}"
+        ws_part = scope or ""
+        return f"slug:live:{len(ws_part)}:{ws_part}:{slug}"
 
     unassigned = []
     synthetic_candidates = []  # (leaf, ws, canonical slug) for unregistered role names
     synthetic_ws = {}  # synthetic branch_id -> its own workspace
     synthetic_branches = []
-    seen_names = set()
+    seen_names = {}
     for row in agents or []:
         if not isinstance(row, dict):
             continue
@@ -247,14 +277,17 @@ def build_tree(registry, agents):
         if name:
             name = _strip_controls(name) or None
         if name:
-            slug = resolve_slug(name, live_names)
-            seen_names.add(name)
-            if slug is not None and slug in families:
+            scope = scope_of(row)
+            index = live_index.get(scope) or {}
+            slug = resolve_slug(name, live_names.get(scope) or {})
+            seen_names.setdefault(scope, set()).add(name)
+            if slug is not None and (scope, slug) in families:
                 leaf = Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
                             pane_id=pane_id, status=status,
-                            role=live_index[slug].get(name) or _prefix_role(name),
-                            depth=2, branch_id=f"slug:{slug}", jumpable=bool(pane_id))
-                families[slug]["leaves"].append(leaf)
+                            role=index[slug].get(name) or _prefix_role(name),
+                            depth=2, branch_id=family_branch_id(scope, slug),
+                            jumpable=bool(pane_id))
+                families[(scope, slug)]["leaves"].append(leaf)
             else:
                 leaf = Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
                             pane_id=pane_id, status=status, role=_prefix_role(name),
@@ -296,26 +329,31 @@ def build_tree(registry, agents):
     if grouped:
         unassigned = [leaf for leaf in unassigned if id(leaf) not in grouped]
 
-    for slug, fam in families.items():
-        for name, role in live_index[slug].items():
-            if name in seen_names:
+    for (scope, slug), fam in families.items():
+        for name, role in live_index[scope][slug].items():
+            seen = seen_names.setdefault(scope, set())
+            if name in seen:
                 continue
-            seen_names.add(name)
-            fam["leaves"].append(Node(id=f"leaf:dead:{name}", kind="leaf", label=_strip_controls(name),
+            seen.add(name)
+            dead_id = f"leaf:dead:{name}" if not scoped else f"leaf:dead:{scope}:{name}"
+            fam["leaves"].append(Node(id=dead_id, kind="leaf", label=_strip_controls(name),
                                       pane_id=None, status="unknown", role=role,
-                                      depth=2, branch_id=f"slug:{slug}", jumpable=False))
+                                      depth=2, branch_id=family_branch_id(scope, slug),
+                                      jumpable=False))
 
-    branches = []
-    for slug, fam in families.items():
+    branches = []  # (node, ws source): ("ws", workspace) or ("resolve", slug)
+    for (scope, slug), fam in families.items():
         leaves = sorted(fam["leaves"], key=_leaf_sort_key)
-        branch_id = f"slug:{slug}"
+        branch_id = family_branch_id(scope, slug)
         live_children, total_children = _child_counts(leaves, fam["label"])
-        branches.append(Node(id=branch_id, kind="branch", label=fam["label"], pane_id=None,
-                             status=_branch_status(leaves), role="other", depth=1,
-                             branch_id=branch_id, jumpable=False,
-                             live_children=live_children,
-                             total_children=total_children, children=leaves))
-    branches.extend(synthetic_branches)
+        node = Node(id=branch_id, kind="branch", label=fam["label"], pane_id=None,
+                    status=_branch_status(leaves), role="other", depth=1,
+                    branch_id=branch_id, jumpable=False,
+                    live_children=live_children,
+                    total_children=total_children, children=leaves)
+        branches.append((node, ("ws", scope) if scoped else ("resolve", slug)))
+    for node in synthetic_branches:
+        branches.append((node, ("ws", synthetic_ws[node.id])))
     unassigned_branch = None
     if unassigned:
         leaves = sorted(unassigned, key=_leaf_sort_key)
@@ -327,7 +365,7 @@ def build_tree(registry, agents):
     branch_key = lambda b: (STATUS_RANK.get(b.status, 4), b.label.lower(), b.id)
 
     def resolve_ws(slug):
-        agents_map = live_index[slug]
+        agents_map = live_index[None][slug]
         foremen = sorted(n for n, r in agents_map.items() if r == "foreman")
         for tier in (foremen, sorted(agents_map)):
             for nm in tier:
@@ -339,17 +377,22 @@ def build_tree(registry, agents):
                     return ws
         return None
 
+    angel_key_ws = {}
+    for ws in sorted(angel_rows):
+        angel_key_ws.setdefault(_ws_key(ws), ws)
     children_by_ws = {ws: [] for ws in angel_rows}
     fallback_children = []
     orphan_exists = False
-    for branch in branches:
-        if branch.id in synthetic_ws:
-            ws = synthetic_ws[branch.id]
-        else:
-            slug = branch.id[len("slug:"):]
-            ws = resolve_ws(slug)
-        if ws is not None and ws in children_by_ws:
-            children_by_ws[ws].append(branch)
+    for branch, (source, value) in branches:
+        ws = resolve_ws(value) if source == "resolve" else value
+        target = None
+        if ws is not None:
+            if scoped:
+                target = angel_key_ws.get(_ws_key(ws))
+            elif ws in children_by_ws:
+                target = ws
+        if target is not None:
+            children_by_ws[target].append(branch)
         else:
             fallback_children.append(branch)
             orphan_exists = True
@@ -1085,12 +1128,62 @@ def _snapshot():
     return snap or None
 
 
-def _registry():
+def _load_registry_file(path):
     try:
-        data = json.loads(Path(REGISTRY_PATH).read_text())
-        return data if isinstance(data, dict) else None
+        data = json.loads(Path(path).read_text())
     except Exception:
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _tree_key(env=None):
+    """State tree key: mirrors orq_impl/paths.py (workspace, pane prefix, unscoped)."""
+    env = os.environ if env is None else env
+    ws = (env.get("HERDR_WORKSPACE_ID") or "").strip()
+    if not ws:
+        pane = (env.get("HERDR_PANE_ID") or "").strip()
+        if ":" in pane:
+            ws = pane.split(":", 1)[0]
+    return _ws_key(ws)
+
+
+def _state_roots(env=None):
+    """Normalized workspace key -> registry dict, from per-workspace state roots."""
+    env = os.environ if env is None else env
+    roots = {}
+    base = Path(STATE_TREES_DIR)
+    if base.is_dir():
+        try:
+            children = sorted(base.iterdir(), key=lambda path: path.name)
+        except OSError:
+            children = []
+        for child in children:
+            if not child.is_dir():
+                continue
+            data = _load_registry_file(child / "tasks.json")
+            if data is not None:
+                roots[_ws_key(child.name)] = data
+    raw = env.get("ORDO_PI_TMP") or ""
+    if raw:
+        root = Path(raw).expanduser()
+        live = Path.home() / ".local" / "state" / "angel"
+        try:
+            resolved, live_resolved = root.resolve(), live.resolve()
+        except OSError:
+            resolved, live_resolved = root, live
+        if root.is_absolute() and not (
+                resolved == live_resolved or resolved.is_relative_to(live_resolved)):
+            data = _load_registry_file(root / "tasks.json")
+            if data is not None:
+                roots[_tree_key(env)] = data
+    return roots
+
+
+def _registry():
+    roots = _state_roots()
+    if roots:
+        return RegistrySet(by_ws=roots)
+    return _load_registry_file(REGISTRY_PATH)
 
 
 def _context():
