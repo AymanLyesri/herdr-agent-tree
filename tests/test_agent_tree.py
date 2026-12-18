@@ -2691,5 +2691,211 @@ class SidebarTokenTests(unittest.TestCase):
         ])
 
 
+class RegistrySourceTests(unittest.TestCase):
+    """Per-workspace state roots: discovery, scoping, ids, fallback and read-only sync."""
+
+    def _trees(self, root, files):
+        """Write trees/<name>/tasks.json; a None value leaves tasks.json missing."""
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            path = root / name
+            path.mkdir(parents=True, exist_ok=True)
+            if data is not None:
+                (path / "tasks.json").write_text(
+                    data if isinstance(data, str) else json.dumps(data))
+        return root
+
+    def _env(self, **values):
+        env = {"ORDO_PI_TMP": "", "HERDR_WORKSPACE_ID": "", "HERDR_PANE_ID": ""}
+        env.update(values)
+        return mock.patch.dict(os.environ, env, clear=False)
+
+    def test_a_two_roots_same_slug_get_composite_ids_and_scoped_families(self):
+        with tempfile.TemporaryDirectory() as td, self._env():
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"extload": record("working", {
+                    "foreman-extload": {"role": "foreman"},
+                    "worker-extload-1": {"role": "worker"}})},
+                "w7": {"extload": record("working", {
+                    "foreman-extload": {"role": "foreman"},
+                    "worker-extload-2": {"role": "worker"}})},
+            })
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(Path(td) / "live.json")):
+                reg = at._registry()
+            self.assertIsInstance(reg, at.RegistrySet)
+            rows = [angel("w6"), angel("w7"),
+                    agent("foreman-extload", "w6:p2"), agent("worker-extload-1", "w6:p3"),
+                    agent("foreman-extload", "w7:p2"), agent("worker-extload-2", "w7:p3")]
+            roots = at.build_tree(reg, rows)
+            self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w7"])
+            self.assertEqual(sorted(branch_ids(roots)),
+                             ["slug:live:2:w6:extload", "slug:live:2:w7:extload"])
+            w6 = next(r for r in roots if r.id == "angel:w6")
+            w7 = next(r for r in roots if r.id == "angel:w7")
+            self.assertEqual(sorted(l.label for b in w6.children for l in b.children),
+                             ["foreman-extload", "worker-extload-1"])
+            self.assertEqual(sorted(l.label for b in w7.children for l in b.children),
+                             ["foreman-extload", "worker-extload-2"])
+
+    def test_b_row_cannot_resolve_another_workspaces_family(self):
+        with tempfile.TemporaryDirectory() as td, self._env(HERDR_WORKSPACE_ID="w7"):
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}})}})
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(Path(td) / "live.json")):
+                reg = at._registry()
+            roots = at.build_tree(reg, [angel("w6"), agent("foreman-alpha", "w7:p2")])
+            foreign = next(l for l in leaves(roots) if l.pane_id == "w7:p2")
+            self.assertEqual(foreign.branch_id, "unassigned")
+            self.assertIn(foreign, [l for r in roots for b in r.children
+                                    if b.branch_id == "unassigned" for l in b.children])
+            alpha = [b for r in roots if r.id == "angel:w6" for b in r.children
+                     if b.id == "slug:alpha"]
+            self.assertEqual(len(alpha), 1)
+            self.assertNotIn("w7:p2", [l.pane_id for l in alpha[0].children])
+
+    def test_c_missing_workspace_root_is_empty_and_never_live_fallback(self):
+        with tempfile.TemporaryDirectory() as td, self._env(HERDR_WORKSPACE_ID="w8"):
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}})}})
+            live = Path(td) / "live.json"
+            live.write_text(json.dumps(
+                {"stale": record("working", {"foreman-stale": {"role": "foreman"}})}))
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                reg = at._registry()
+            self.assertIsInstance(reg, at.RegistrySet)
+            self.assertEqual(reg.by_ws.get("w8", {}), {})
+            roots = at.build_tree(reg, [angel("w8"), agent("foreman-stale", "w8:p2")])
+            leaf = next(l for l in leaves(roots) if l.pane_id == "w8:p2")
+            self.assertEqual(leaf.branch_id, "unassigned")
+            self.assertNotIn("slug:stale", branch_ids(roots))
+
+    def test_d_zero_state_roots_returns_flat_live_registry(self):
+        with tempfile.TemporaryDirectory() as td, self._env(HERDR_WORKSPACE_ID="w6"):
+            trees = self._trees(Path(td) / "trees", {})
+            live_data = {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}})}
+            live = Path(td) / "live.json"
+            live.write_text(json.dumps(live_data))
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                reg = at._registry()
+            self.assertEqual(reg, live_data)
+            rows = [angel("w6"), angel("w7"), agent("foreman-alpha", "w7:p2")]
+            roots = at.build_tree(reg, rows)
+            w7 = next(r for r in roots if r.id == "angel:w7")
+            self.assertEqual([b.id for b in w7.children], ["slug:alpha"])
+
+    def test_e_corrupt_or_non_dict_tasks_json_ignored(self):
+        with tempfile.TemporaryDirectory() as td, self._env():
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}})},
+                "w7": "{not json",
+                "w8": [1, 2],
+                "w9": None,
+            })
+            live_data = {"stale": record("working", {})}
+            live = Path(td) / "live.json"
+            live.write_text(json.dumps(live_data))
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                self.assertEqual(sorted(at._state_roots()), ["w6"])
+                self.assertEqual(at._registry().by_ws, at._state_roots())
+            bad = self._trees(Path(td) / "bad", {"w7": "{not json", "w8": [1, 2]})
+            with mock.patch.object(at, "STATE_TREES_DIR", str(bad)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                self.assertEqual(at._registry(), live_data)
+            empty = self._trees(Path(td) / "empty", {"w6": {}})
+            with mock.patch.object(at, "STATE_TREES_DIR", str(empty)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                reg = at._registry()  # a valid empty root blocks live fallback
+                self.assertIsInstance(reg, at.RegistrySet)
+                self.assertEqual(reg.by_ws, {"w6": {}})
+            odd = self._trees(Path(td) / "odd", {
+                "w 6": {"gamma": record("working", {"foreman-gamma": {"role": "foreman"}})}})
+            with mock.patch.object(at, "STATE_TREES_DIR", str(odd)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)):
+                self.assertEqual(sorted(at._state_roots()), ["w_6"])  # dir name normalized
+                roots = at.build_tree(at._registry(), [angel("w 6"),
+                                                      agent("foreman-gamma", "w 6:p2")])
+                self.assertEqual([b.id for r in roots if r.id == "angel:w 6"
+                                  for b in r.children], ["slug:gamma"])
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)), \
+                    mock.patch("pathlib.Path.iterdir", side_effect=OSError("boom")):
+                self.assertEqual(at._state_roots(), {})  # unreadable dir scan is not fatal
+                self.assertEqual(at._registry(), live_data)
+
+    def test_f_ordo_pi_tmp_override_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {"foreman-alpha": {"role": "foreman"}})}})
+            override = Path(td) / "override"
+            override.mkdir()
+            (override / "tasks.json").write_text(json.dumps(
+                {"beta": record("working", {"foreman-beta": {"role": "foreman"}})}))
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)):
+                got = at._state_roots({"ORDO_PI_TMP": str(override),
+                                       "HERDR_WORKSPACE_ID": "w6", "HERDR_PANE_ID": ""})
+                self.assertEqual(sorted(got), ["w6"])
+                self.assertIn("beta", got["w6"])
+                self.assertNotIn("alpha", got["w6"])
+                got = at._state_roots({"ORDO_PI_TMP": str(override),
+                                       "HERDR_WORKSPACE_ID": "", "HERDR_PANE_ID": ""})
+                self.assertIn("beta", got["unscoped"])
+                self.assertIn("alpha", got["w6"])
+                for raw in ("relative-root", str(Path.home() / ".local" / "state" / "angel")):
+                    got = at._state_roots({"ORDO_PI_TMP": raw,
+                                           "HERDR_WORKSPACE_ID": "w6", "HERDR_PANE_ID": ""})
+                    self.assertEqual(sorted(got), ["w6"])
+                    self.assertIn("alpha", got["w6"])
+                    self.assertNotIn("beta", got["w6"])
+
+    def test_g_scoped_dead_agents_unique_ids_and_footer(self):
+        with tempfile.TemporaryDirectory() as td, self._env():
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {"shared-dead": {"role": "worker"}})},
+                "w7": {"beta": record("working", {"shared-dead": {"role": "worker"}})},
+            })
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(Path(td) / "live.json")):
+                reg = at._registry()
+            roots = at.build_tree(reg, [angel("w6"), angel("w7")])
+            self.assertEqual(at.footer_counts(roots)["dead"], 2)
+            w6 = next(r for r in roots if r.id == "angel:w6")
+            w7 = next(r for r in roots if r.id == "angel:w7")
+            self.assertEqual([l.id for b in w6.children for l in b.children],
+                             ["leaf:dead:w6:shared-dead"])
+            self.assertEqual([l.id for b in w7.children for l in b.children],
+                             ["leaf:dead:w7:shared-dead"])
+
+    def test_h_sync_uses_scoped_assignments_and_registry_is_read_only(self):
+        with tempfile.TemporaryDirectory() as td, self._env(HERDR_WORKSPACE_ID="w6"):
+            trees = self._trees(Path(td) / "trees", {
+                "w6": {"alpha": record("working", {
+                    "foreman-alpha": {"role": "foreman"},
+                    "worker-alpha": {"role": "worker"}})}})
+            live = Path(td) / "live.json"
+            live.write_text(json.dumps(
+                {"stale": record("working", {"foreman-stale": {"role": "foreman"}})}))
+            tasks = trees / "w6" / "tasks.json"
+            before = (tasks.read_bytes(), tasks.stat().st_mtime_ns)
+            rows = [angel("w6"), agent("foreman-alpha", "w6:p2"), agent("worker-alpha", "w6:p3")]
+            snapshot = {"panes": rows, "agents": rows}
+            with mock.patch.object(at, "STATE_TREES_DIR", str(trees)), \
+                    mock.patch.object(at, "REGISTRY_PATH", str(live)), \
+                    mock.patch.object(at, "_snapshot", return_value=snapshot), \
+                    mock.patch.object(at, "_sidebar_exclude", return_value=set()), \
+                    mock.patch.object(at, "_apply_agent_view", return_value=None), \
+                    mock.patch.object(at, "_run", return_value=SimpleNamespace(
+                        returncode=0, stdout="", stderr="")) as run:
+                self.assertEqual(at._sync(), 0)
+                expected = sync_argv(at.sidebar_assignments(at._registry(), rows))
+            self.assertEqual([c.args[0] for c in run.call_args_list], expected)
+            self.assertEqual((tasks.read_bytes(), tasks.stat().st_mtime_ns), before)
+
+
 if __name__ == "__main__":
     unittest.main()
