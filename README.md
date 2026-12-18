@@ -62,24 +62,24 @@ status glyph rides in `$tree` and so renders in its title style.
    `(pane_id, tree_text, tree_rank, has_tree_gap, worktree, branch)`
    assignment per live agent pane, the Angel roots first by workspace, then each root's
    foreman branches and their live leaves in tree encounter order
-   (`Angel w6`, `├─ foreman-x`, `│  ├─ worker-x`,
-   `│  └─ reviewer-x`, `└─ foreman-y`, `Angel w7`,
+   (`Angel w6`, `├─ foreman-x`, `│   ├─ worker-x`,
+   `│   └─ reviewer-x`, `└─ foreman-y`, `Angel w7`,
    `└─ foreman-z`).
    Herdr renders two rows per agent entry: row index 0 (1-space indent)
    shows `$tree`, row index 1 (3-space indent, tokens joined by ` · `)
    shows `$worktree` and `$branch`. Columns below are rendered columns C,
    0-based from the row start. A node at depth d (0 root, 1 branch or
    attached/deferred child of a root, 2 leaf under a branch) has its
-   status glyph at C=1+3d, its title connector at C=3+3d for d>=1 (`├`
-   not-last-sibling, `└` last-sibling), its title label at C=6+3d (root
-   label C=3, after glyph and space), and its detail text at C=9+3d.
-   Ancestor rails (`│`) sit at C=3+3k for each ancestor level k in
-   1..d-1 that is not a last sibling, in both lines; the detail line also
-   carries the own-level rail at C=3+3d (d>=1, not last sibling) and the
-   children rail at C=6+3d (the node has emitted children, roots
-   included). The `$tree` token starts at C=1 and the `$worktree` token
-   at C=3, compensating for herdr's fixed indents. The glyph is the
-   emitted pane's own live `agent_status` (blocked `✗`, working `●`,
+   status glyph at C=1+4d, its title connector at C=3+4d for d>=1 (`├`
+   not-last-sibling, `└` last-sibling), its title label at C=6+4d (root
+   label C=3, after glyph and space), and its detail text at C=9+4d.
+   Rails (`│`) sit on connector columns R(k)=3+4k: in the title line for
+   each ancestor level k in 1..d-1 that is not a last sibling; in the
+   detail line the same ancestors, the own-level rail at R(d) (d>=1, not
+   last sibling) and the children rail at R(d+1) (the node has emitted
+   children, roots included). The `$tree` token starts at C=1 and the
+   `$worktree` token at C=3, compensating for herdr's fixed indents.
+   The glyph is the emitted pane's own live `agent_status` (blocked `✗`, working `●`,
    done `✓`, idle `○`, unknown `?`), on every node including leaves.
    Last-row choices consider emitted rows only. Herdr trims leading
    whitespace, so any token text that would start with a space is
@@ -93,11 +93,11 @@ status glyph rides in `$tree` and so renders in its title style.
    unassigned agents with no workspace Angel come last, under the
    fallback root.
 2. Token values: `$tree` is the title line (ancestor rails, status glyph,
-   connector and label); a dead or unsafe foreman's branch line is
-   anchored on its first emittable live leaf, which then carries the
-   branch title followed by that leaf's connector+label at depth-1
-   geometry. `$worktree` is the detail line: its rail prefix, then the
-   basename of the row's `cwd` (fallback `foreground_cwd`, trailing slash
+   connector and label); a family whose foreman pane is dead or unsafe
+   has no branch row, and its live leaves are emitted at depth 1 under
+   the Angel root in family order. `$worktree` is the detail line: its
+   rail prefix, then the basename of the row's `cwd` (fallback
+   `foreground_cwd`, trailing slash
    stripped; exact `$HOME` renders `~`). `$branch` is the git branch of
    that directory (walking up to the first `.git`, directory or `gitdir:`
    file; detached HEAD or no repo is absent). `worktree` and `branch` are

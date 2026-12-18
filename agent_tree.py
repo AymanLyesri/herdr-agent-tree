@@ -545,19 +545,20 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
 
     `agents` is a live row list (see build_tree) or a snapshot dict.
     Two-line tree geometry, in rendered columns C (0-based from row
-    start): a node at depth d has its status glyph at C=1+3d, its title
-    connector at C=3+3d (d>=1), title label at C=6+3d (root label C=3),
-    and detail text at C=9+3d. Title ancestor rails sit at C=3+3k for
-    each ancestor level k in 1..d-1 that is not a last sibling; detail
-    rails are the same ancestors at C=3+3k, the own-level rail at
-    C=3+3d (d>=1, not last sibling) and the children rail at C=6+3d
-    (node has emitted children). The title token starts at C=1 and the
-    detail token at C=3, so each compensates for herdr's fixed indent.
-    The glyph is the emitted pane's own live agent_status. Last-row
-    determination uses only emitted rows. The live foreman leaf carries
-    its branch line (`├─ foreman-x`); when the foreman is dead or unsafe,
-    the first emittable live leaf carries the branch line before its own
-    leaf connector+label, at depth-1 geometry. Dead registry agents
+    start): a node at depth d has its status glyph at C=1+4d, its title
+    connector at C=3+4d (d>=1), title label at C=6+4d (root label C=3),
+    and detail text at C=9+4d. Rails sit on connector columns R(k)=3+4k:
+    the title line carries each ancestor level k in 1..d-1 that is not a
+    last sibling; the detail line carries the same ancestors, the
+    own-level rail at R(d) (d>=1, not last sibling) and the children rail
+    at R(d+1) (node has emitted children). The title token starts at C=1
+    and the detail token at C=3, so each compensates for herdr's fixed
+    indent. The glyph is the emitted pane's own live agent_status.
+    Last-row determination uses only emitted rows. The live foreman leaf
+    carries its branch line (`├─ foreman-x`); a family whose foreman is
+    dead or unsafe has no branch row: its live leaves emit at depth 1
+    under the Angel root, with is_last computed across all depth-1
+    siblings of that root. Dead registry agents
     appear nowhere (never as assignments). Unassigned leaves whose
     workspace has a real Angel attach under that Angel as depth-1 leaves
     (no branch header); otherwise they stay under the fallback root.
@@ -616,52 +617,42 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
             entries.append((branch, live, foreman))
         per_root.append((root, entries))
 
-    def branch_emittable(entry):
-        return any(_safe_pane_id(leaf.pane_id) for leaf in entry[1])
-
     out = []
     seen = set()
 
-    def emit(pane_id, depth, label, ancestors=(), is_last=True,
-             suffix=""):
+    def emit(pane_id, depth, label, ancestors=(), is_last=True):
         if not _safe_pane_id(pane_id) or pane_id in seen:
             return None
         seen.add(pane_id)
         node = {"pane": pane_id, "depth": depth, "label": label,
                 "ancestors": list(ancestors), "is_last": is_last,
-                "has_children": False, "suffix": suffix,
+                "has_children": False,
                 "status": pane_status.get(pane_id, "unknown")}
         out.append(node)
         return node
 
-    def emit_entry(entry, is_last):
+    def emit_entry(entry, depth1_last):
         branch, live, foreman = entry
         head = None
         children_start = None
-        anchor = None
-        if foreman is not None and _safe_pane_id(foreman.pane_id) and foreman.pane_id not in seen:
-            head = emit(foreman.pane_id, 1, branch.label, is_last=is_last)
+        if (foreman is not None and _safe_pane_id(foreman.pane_id)
+                and foreman.pane_id not in seen):
+            head = emit(foreman.pane_id, 1, branch.label,
+                        is_last=foreman.pane_id == depth1_last)
             children_start = len(out)
-        else:
-            # Dead/unsafe foreman: anchor branch line on first emittable leaf.
-            for leaf in live:
-                if leaf is not foreman and _safe_pane_id(leaf.pane_id) and leaf.pane_id not in seen:
-                    anchor = leaf
-                    break
         rest = [leaf for leaf in live
                 if leaf is not foreman and _safe_pane_id(leaf.pane_id)]
         last_rest = rest[-1] if rest else None
         for leaf in rest:
             if leaf.pane_id in seen:
                 continue
-            leaf_conn = "\u2514" if leaf is last_rest else "\u251c"
-            if leaf is anchor:
-                head = emit(leaf.pane_id, 1, branch.label, is_last=is_last,
-                            suffix=f" {leaf_conn}\u2500 {leaf.label}")
-                children_start = len(out)
-            else:
-                emit(leaf.pane_id, 2, leaf.label, ancestors=[not is_last],
+            if head is not None:
+                emit(leaf.pane_id, 2, leaf.label,
+                     ancestors=[not head["is_last"]],
                      is_last=leaf is last_rest)
+            else:
+                emit(leaf.pane_id, 1, leaf.label,
+                     is_last=leaf.pane_id == depth1_last)
         if head is not None and children_start is not None:
             head["has_children"] = len(out) > children_start
 
@@ -672,19 +663,31 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         is_real = root.id.startswith("angel:")
         root_attached = [leaf for leaf in attached.get(root.id, [])
                          if _safe_pane_id(leaf.pane_id)]
-        branch_descs = [e for e in entries if branch_emittable(e)]
-        below = len(root_attached) + (0 if is_real or not deferred_emittable else 1)
-        total_desc = len(branch_descs) + below
-        branch_pos = {id(e): i for i, e in enumerate(branch_descs)}
+        depth1 = []
+        for entry in entries:
+            _, live, foreman = entry
+            if (foreman is not None and _safe_pane_id(foreman.pane_id)
+                    and foreman.pane_id not in seen):
+                depth1.append(foreman.pane_id)
+            else:
+                depth1.extend(leaf.pane_id for leaf in live
+                              if leaf is not foreman
+                              and _safe_pane_id(leaf.pane_id)
+                              and leaf.pane_id not in seen)
+        depth1.extend(leaf.pane_id for leaf in root_attached
+                      if leaf.pane_id not in seen)
+        if not is_real:
+            depth1.extend(leaf.pane_id for leaf in deferred_emittable
+                          if leaf.pane_id not in seen)
+        depth1_last = depth1[-1] if depth1 else None
         root_node = None
         if root.pane_id is not None:
             root_node = emit(root.pane_id, 0, root.label)
         for entry in entries:
-            pos = branch_pos.get(id(entry))
-            emit_entry(entry, pos is not None and pos == total_desc - 1)
-        for j, leaf in enumerate(root_attached):
+            emit_entry(entry, depth1_last)
+        for leaf in root_attached:
             emit(leaf.pane_id, 1, leaf.label,
-                 is_last=len(branch_descs) + j == total_desc - 1)
+                 is_last=leaf.pane_id == depth1_last)
         if root_node is not None:
             root_node["has_children"] = len(out) > group_start + 1
         if is_real and len(out) > group_start:
@@ -695,17 +698,17 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
 
     def title(node):
         depth = node["depth"]
-        prefix = [" "] * (3 * depth)
+        prefix = [" "] * (4 * depth)
         for k in range(1, depth):
             if node["ancestors"][k - 1]:
-                prefix[3 * k + 2] = "\u2502"
+                prefix[4 * k + 2] = "\u2502"
         glyph = STATUS_ICON.get(node["status"], "?")
         if depth == 0:
             text = f"{glyph} {node['label']}"
         else:
             conn = "\u2514" if node["is_last"] else "\u251c"
             text = ("".join(prefix) + glyph + " " + conn + "\u2500 "
-                    + node["label"] + node["suffix"])
+                    + node["label"])
         text = _strip_controls(text)
         if text[:1] == " ":
             text = "\u2060" + text
@@ -713,14 +716,14 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
 
     def detail(node, worktree):
         depth = node["depth"]
-        prefix = [" "] * (6 + 3 * depth)
+        prefix = [" "] * (6 + 4 * depth)
         for k in range(1, depth):
             if node["ancestors"][k - 1]:
-                prefix[3 * k] = "\u2502"
+                prefix[4 * k] = "\u2502"
         if depth >= 1 and not node["is_last"]:
-            prefix[3 * depth] = "\u2502"
+            prefix[4 * depth] = "\u2502"
         if node["has_children"]:
-            prefix[3 * depth + 3] = "\u2502"
+            prefix[4 * depth + 4] = "\u2502"
         return ("\u2060" + "".join(prefix) + worktree)[:80]
 
     width = len(str(len(out)))
