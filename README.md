@@ -71,7 +71,11 @@ status glyph rides in `$tree` and so renders in its title style.
    exists) plus the live snapshot, and produces one
    `(pane_id, tree_text, tree_rank, has_tree_gap, worktree, branch)`
    assignment per live agent pane, the Angel roots first by workspace, then each root's
-   foreman branches and their live leaves in tree encounter order
+   foreman branches and their live leaves in pre-order tree encounter
+   order: a branch, then its leaves depth-first (children emit after
+   their parent), a leaf with a recorded `"parent"` nested under its
+   parent leaf at arbitrary depth, and siblings at every level in the
+   existing status/role/name order
    (`Angel w6`, `├─ foreman-x`, `│   ├─ worker-x`,
    `│   └─ reviewer-x`, `└─ foreman-y`, `Angel w7`,
    `└─ foreman-z`).
@@ -79,15 +83,18 @@ status glyph rides in `$tree` and so renders in its title style.
    shows `$tree`, row index 1 (3-space indent, tokens joined by ` · `)
    shows `$worktree` and `$branch`. Columns below are rendered columns C,
    0-based from the row start. A node at depth d (0 root, 1 branch or
-   attached/deferred child of a root, 2 leaf under a branch) has its
-   status glyph at C=1+4d, its title connector at C=3+4d for d>=1 (`├`
-   not-last-sibling, `└` last-sibling), its title label at C=6+4d (root
-   label C=3, after glyph and space), and its detail text at C=9+4d.
+   attached/deferred child of a root, 2 top-level leaf under a live head
+   or child of a depth-1 leaf, d>=3 nested leaf under its recorded
+   parent) has its status glyph at C=1+4d, its title connector at C=3+4d
+   for d>=1 (`├` not-last-sibling, `└` last-sibling), its title label at
+   C=6+4d (root label C=3, after glyph and space), and its detail text at
+   C=9+4d.
    Rails (`│`) sit on connector columns R(k)=3+4k: in the title line for
    each ancestor level k in 1..d-1 that is not a last sibling; in the
    detail line the same ancestors, the own-level rail at R(d) (d>=1, not
    last sibling) and the children rail at R(d+1) (the node has emitted
-   children, roots included). The `$tree` token starts at C=1 and the
+   children, roots included). The same column and rail formulas apply at
+   every depth. The `$tree` token starts at C=1 and the
    `$worktree` token at C=3, compensating for herdr's fixed indents.
    The glyph is the emitted pane's own live `agent_status` (blocked `✗`, working `●`,
    done `✓`, idle `○`, unknown `?`), on every node including leaves.
@@ -103,9 +110,13 @@ status glyph rides in `$tree` and so renders in its title style.
    unassigned agents with no workspace Angel come last, under the
    fallback root.
 2. Token values: `$tree` is the title line (ancestor rails, status glyph,
-   connector and label); a family whose foreman pane is dead or unsafe
-   has no branch row, and its live leaves are emitted at depth 1 under
-   the Angel root in family order. `$worktree` is the detail line: its
+   connector and label); nested leaves use the same `$tree`/`$worktree`
+   geometry at every depth, and the live foreman head stays at depth 1.
+   A family whose foreman pane is dead or unsafe has no branch row, and
+   its live leaves are emitted at depth 1 under
+   the Angel root in family order. A leaf whose recorded parent is
+   missing, dead, unsafe or out of scope falls back to the flat family
+   layout. `$worktree` is the detail line: its
    rail prefix, then the basename of the row's `cwd` (fallback
    `foreground_cwd`, trailing slash
    stripped; exact `$HOME` renders `~`). `$branch` is the git branch of
@@ -186,8 +197,26 @@ subscribing would be a needless storm of redundant syncs.
   read as a slice ordinal, so an unregistered slug legitimately ending in
   `-<digits>` in the same workspace shares the base slug's branch
   (registry-known slugs unaffected because resolve_slug matches first).
+  A live registry agent entry may carry an optional `"parent"` (the
+  parent agent name, `str | None`, recorded at spawn from the live
+  spawner pane `HERDR_PANE_ID`, set only on a fresh spawn and preserved
+  across reset/fresh/dispatch): it is resolved by exact raw agent name
+  within the child's same workspace registry scope and family branch,
+  against live safe leaves only, never by role inference, so only
+  another live non-head leaf hosts a child. A live leaf with a
+  resolvable live non-head parent leaf nests under it at arbitrary
+  depth (children emit pre-order after their parent, siblings at every
+  level in the existing status/role/name order); the family foreman
+  head stays pinned at depth 1, so a child whose parent is the foreman
+  stays top-level under it at depth 2. A missing, null, dead, unsafe,
+  unknown, self, cyclic, cross-workspace or cross-branch parent leaves
+  the leaf in the flat family layout; malformed duplicate names resolve
+  to the first sorted live record, and a cycle skips the offending edge
+  so every live leaf emits once; branch ids and folds are unchanged,
+  and the registry stays read-only.
 - Registry agents with no live pane are dead `?` leaves under their family,
-  counted only in the footer `dead`. Live orphans/strangers/unnamed panes go to
+  flat under it (a recorded `"parent"` never nests a dead leaf), counted
+  only in the footer `dead`. Live orphans/strangers/unnamed panes go to
   one jumpable `Unassigned` branch — every live pane and every registry
   agent appears exactly once in its workspace root.
 - Status icons: blocked `✗`, working `●`, done `✓`, idle `○`, unknown/dead `?`.
