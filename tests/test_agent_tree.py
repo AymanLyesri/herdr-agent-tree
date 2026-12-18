@@ -2897,5 +2897,258 @@ class RegistrySourceTests(unittest.TestCase):
             self.assertEqual((tasks.read_bytes(), tasks.stat().st_mtime_ns), before)
 
 
+class ParentNestTests(unittest.TestCase):
+    """Recorded `parent` names nest live leaves; bad links stay flat."""
+
+    @staticmethod
+    def _all(roots):
+        out = []
+
+        def walk(nodes):
+            for node in nodes:
+                out.append(node)
+                walk(node.children)
+
+        for root in roots or []:
+            for branch in root.children:
+                walk(branch.children)
+        return out
+
+    def test_depth3_scout_under_planner_exact(self):
+        reg = {"nest": record("working", {
+            "foreman-nest": {"role": "foreman"},
+            "planner-nest": {"role": "planner"},
+            "scout-nest": {"role": "scout", "parent": "planner-nest"}})}
+        rows = [angel("w6"), agent("foreman-nest", "w6:p2"),
+                agent("planner-nest", "w6:p3"), agent("scout-nest", "w6:p4")]
+        roots = at.build_tree(reg, rows)
+        depths = {leaf.label: leaf.depth for leaf in self._all(roots)}
+        self.assertEqual((depths["planner-nest"], depths["scout-nest"]), (2, 3))
+        got = at.sidebar_assignments(reg, rows)
+        self.assertEqual([row[0] for row in got], ["w6:p1", "w6:p2", "w6:p3", "w6:p4"])
+        text = {row[0]: row[1] for row in got}
+        glyph = at.STATUS_ICON["working"]
+        self.assertEqual(text["w6:p2"], "\u2060    " + glyph + " \u2514\u2500 foreman-nest")
+        self.assertEqual(text["w6:p3"], "\u2060        " + glyph + " \u2514\u2500 planner-nest")
+        self.assertEqual(text["w6:p4"], "\u2060            " + glyph + " \u2514\u2500 scout-nest")
+        # depth >= 3 with a non-last ancestor: rails, is_last and has_children
+        with tempfile.TemporaryDirectory() as td:
+            reg = {"nest": record("working", {
+                "foreman-nest": {"role": "foreman"},
+                "planner-nest": {"role": "planner"},
+                "planner-nest-2": {"role": "planner"},
+                "worker-nest": {"role": "worker", "parent": "planner-nest"},
+                "scout-nest": {"role": "scout", "parent": "planner-nest"}})}
+            rows = [angel("w6"), agent("foreman-nest", "w6:p2"),
+                    agent("planner-nest", "w6:p3", cwd=td),
+                    agent("planner-nest-2", "w6:p4"),
+                    agent("worker-nest", "w6:p5", cwd=td),
+                    agent("scout-nest", "w6:p6", cwd=td)]
+            got = {row[0]: row for row in at.sidebar_assignments(reg, rows)}
+            name = Path(td).name
+            self.assertEqual(got["w6:p3"][1],
+                             "\u2060        " + glyph + " \u251c\u2500 planner-nest")
+            self.assertEqual(got["w6:p3"][4],
+                             "\u2060" + " " * 8 + "\u2502" + "   " + "\u2502" + " " + name)
+            self.assertEqual(got["w6:p5"][1],
+                             "\u2060" + " " * 10 + "\u2502 " + glyph + " \u251c\u2500 worker-nest")
+            self.assertEqual(got["w6:p5"][4],
+                             "\u2060" + " " * 8 + "\u2502" + "   " + "\u2502" + "     " + name)
+            self.assertEqual(got["w6:p6"][1],
+                             "\u2060" + " " * 10 + "\u2502 " + glyph + " \u2514\u2500 scout-nest")
+            self.assertEqual(got["w6:p6"][4],
+                             "\u2060" + " " * 8 + "\u2502" + "         " + name)
+
+    def test_sibling_and_child_order_preorder(self):
+        reg = {"ord": record("working", {
+            "foreman-ord": {"role": "foreman"},
+            "planner-ord": {"role": "planner"},
+            "planner-ord-2": {"role": "planner"},
+            "worker-ord": {"role": "worker", "parent": "planner-ord"},
+            "reviewer-ord": {"role": "reviewer", "parent": "planner-ord"},
+            "scout-ord": {"role": "scout", "parent": "planner-ord"}})}
+        rows = [angel("w6"), agent("foreman-ord", "w6:p2"),
+                agent("planner-ord", "w6:p3"), agent("planner-ord-2", "w6:p4"),
+                agent("scout-ord", "w6:p5"), agent("worker-ord", "w6:p6"),
+                agent("reviewer-ord", "w6:p7")]
+        roots = at.build_tree(reg, rows)
+        branch = next(b for r in roots for b in r.children if b.id == "slug:ord")
+        self.assertEqual([leaf.label for leaf in branch.children],
+                         ["foreman-ord", "planner-ord", "planner-ord-2"])
+        planner = next(leaf for leaf in branch.children if leaf.label == "planner-ord")
+        self.assertEqual([leaf.label for leaf in planner.children],
+                         ["worker-ord", "reviewer-ord", "scout-ord"])
+        self.assertEqual([row[0] for row in sidebar(reg, rows)],
+                         ["w6:p1", "w6:p2", "w6:p3", "w6:p6", "w6:p7", "w6:p5", "w6:p4"])
+
+    def test_arbitrary_depth_chain_and_head_parent_flat(self):
+        reg = {"chain": record("working", {
+            "foreman-chain": {"role": "foreman"},
+            "planner-chain": {"role": "planner", "parent": "foreman-chain"},
+            "worker-chain": {"role": "worker", "parent": "planner-chain"},
+            "scout-chain": {"role": "scout", "parent": "worker-chain"},
+            "reviewer-chain": {"role": "reviewer", "parent": "scout-chain"}})}
+        names = ["foreman-chain", "planner-chain", "worker-chain",
+                 "scout-chain", "reviewer-chain"]
+        rows = [angel("w6")] + [agent(name, f"w6:p{i + 2}") for i, name in enumerate(names)]
+        depths = {leaf.label: leaf.depth for leaf in self._all(at.build_tree(reg, rows))}
+        self.assertEqual([depths[name] for name in names[1:]], [2, 3, 4, 5])
+        text = {row[0]: row[1] for row in sidebar(reg, rows)}
+        glyph = at.STATUS_ICON["working"]
+        self.assertEqual(text["w6:p3"], "\u2060        " + glyph + " \u2514\u2500 planner-chain")
+        self.assertEqual(text["w6:p4"], "\u2060            " + glyph + " \u2514\u2500 worker-chain")
+        self.assertEqual(text["w6:p5"], "\u2060                " + glyph + " \u2514\u2500 scout-chain")
+        self.assertEqual(text["w6:p6"], "\u2060                    " + glyph + " \u2514\u2500 reviewer-chain")
+
+    def test_dead_missing_and_cross_scope_parent_fallback_flat(self):
+        reg = at.RegistrySet(by_ws={
+            "w6": {"alpha": record("working", {
+                "foreman-alpha": {"role": "foreman"},
+                "planner-alpha": {"role": "planner", "parent": "ghost-alpha"},
+                "worker-alpha": {"role": "worker", "parent": "dead-alpha"},
+                "scout-alpha": {"role": "scout", "parent": "planner-beta"},
+                "reviewer-alpha": {"role": "reviewer", "parent": None},
+                "dead-alpha": {"role": "worker"}})},
+            "w7": {"beta": record("working", {
+                "foreman-beta": {"role": "foreman"},
+                "planner-beta": {"role": "planner"}})}})
+        rows = [angel("w6"), angel("w7"),
+                agent("foreman-alpha", "w6:p2"), agent("planner-alpha", "w6:p3"),
+                agent("worker-alpha", "w6:p4"), agent("scout-alpha", "w6:p5"),
+                agent("reviewer-alpha", "w6:p6"),
+                agent("foreman-beta", "w7:p2"), agent("planner-beta", "w7:p3")]
+        roots = at.build_tree(reg, rows)
+        alpha = next(b for r in roots if r.id == "angel:w6" for b in r.children
+                     if b.id == "slug:alpha")
+        self.assertEqual([leaf.label for leaf in alpha.children],
+                         ["foreman-alpha", "planner-alpha", "worker-alpha",
+                          "reviewer-alpha", "scout-alpha", "dead-alpha"])
+        self.assertTrue(all(leaf.children == [] for leaf in alpha.children))
+        beta = next(b for r in roots if r.id == "angel:w7" for b in r.children
+                    if b.id == "slug:beta")
+        planner_beta = next(leaf for leaf in beta.children if leaf.label == "planner-beta")
+        self.assertEqual(planner_beta.children, [])
+        text = {row[0]: row[1] for row in sidebar(reg, rows)}
+        self.assertEqual(sorted(text), ["w6:p1", "w6:p2", "w6:p3", "w6:p4", "w6:p5",
+                                        "w6:p6", "w7:p1", "w7:p2", "w7:p3"])
+        # parent links stay inside their family record (alpha's b-alpha has none)
+        reg2 = at.RegistrySet(by_ws={"w6": {
+            "alpha": record("working", {"foreman-alpha": {"role": "foreman"},
+                                         "a-alpha": {"role": "planner"},
+                                         "b-alpha": {"role": "worker"}}),
+            "beta": record("working", {"b-alpha": {"role": "worker",
+                                                    "parent": "a-alpha"}})}})
+        rows2 = [angel("w6"), agent("foreman-alpha", "w6:p2"),
+                 agent("a-alpha", "w6:p3"), agent("b-alpha", "w6:p4")]
+        roots2 = at.build_tree(reg2, rows2)
+        alpha2 = next(b for r in roots2 if r.id == "angel:w6" for b in r.children
+                      if b.id == "slug:alpha")
+        self.assertEqual([leaf.label for leaf in alpha2.children],
+                         ["foreman-alpha", "a-alpha", "b-alpha"])
+        self.assertTrue(all(leaf.children == [] for leaf in alpha2.children))
+        # only live-stage records with non-empty string parents contribute
+        self.assertEqual(at.build_parent_index({
+            "live": record("working", {"a-x": {"parent": "b-x"},
+                                        "c-x": {"parent": 42},
+                                        "d-x": {"parent": ""},
+                                        "e-x": {"parent": None},
+                                        "f-x": {}}),
+            "done": record("done", {"g-x": {"parent": "a-x"}})}),
+            {"a-x": "b-x"})
+
+    def test_dead_or_unsafe_foreman_nests_children_at_depth2(self):
+        reg = {"delta": record("working", {
+            "foreman-delta": {"role": "foreman"},
+            "planner-delta": {"role": "planner"},
+            "scout-delta": {"role": "scout", "parent": "planner-delta"}})}
+        glyph = at.STATUS_ICON["working"]
+        # dead foreman: no live head row
+        rows = [angel("w6"), agent("planner-delta", "w6:p2"),
+                agent("scout-delta", "w6:p3")]
+        text = {row[0]: row[1] for row in sidebar(reg, rows)}
+        self.assertEqual(text["w6:p2"], "\u2060    " + glyph + " \u2514\u2500 planner-delta")
+        self.assertEqual(text["w6:p3"], "\u2060        " + glyph + " \u2514\u2500 scout-delta")
+        # unsafe foreman pane id: same no-head geometry
+        bad = agent("foreman-delta", "-w6:p9")
+        bad["workspace_id"] = "w6"
+        rows = [angel("w6"), bad, agent("planner-delta", "w6:p2"),
+                agent("scout-delta", "w6:p3")]
+        text = {row[0]: row[1] for row in sidebar(reg, rows)}
+        self.assertEqual(text["w6:p2"], "\u2060    " + glyph + " \u2514\u2500 planner-delta")
+        self.assertEqual(text["w6:p3"], "\u2060        " + glyph + " \u2514\u2500 scout-delta")
+
+    def test_cycle_and_self_parent_keeps_every_leaf_once(self):
+        reg = {"cyc": record("working", {
+            "foreman-cyc": {"role": "foreman"},
+            "a-cyc": {"role": "planner", "parent": "b-cyc"},
+            "b-cyc": {"role": "worker", "parent": "a-cyc"},
+            "c-cyc": {"role": "planner", "parent": "d-cyc"},
+            "d-cyc": {"role": "worker", "parent": "e-cyc"},
+            "e-cyc": {"role": "scout", "parent": "c-cyc"},
+            "self-cyc": {"role": "scout", "parent": "self-cyc"}})}
+        rows = [angel("w6"), agent("foreman-cyc", "w6:p2"), agent("a-cyc", "w6:p3"),
+                agent("b-cyc", "w6:p4"), agent("c-cyc", "w6:p5"),
+                agent("d-cyc", "w6:p6"), agent("e-cyc", "w6:p7"),
+                agent("self-cyc", "w6:p8")]
+        roots = at.build_tree(reg, rows)
+        branch = next(b for r in roots for b in r.children if b.id == "slug:cyc")
+        self.assertEqual(sorted(leaf.label for leaf in branch.children),
+                         ["a-cyc", "b-cyc", "c-cyc", "d-cyc", "e-cyc",
+                          "foreman-cyc", "self-cyc"])
+        self.assertTrue(all(leaf.children == [] for leaf in branch.children))
+        got = [row[0] for row in sidebar(reg, rows)]
+        self.assertEqual(sorted(got), [f"w6:p{i}" for i in range(1, 9)])
+        self.assertEqual(len(got), len(set(got)))
+
+    def test_workspace_scoped_roots_and_branch_ids_preserved(self):
+        family = {"extload": record("working", {
+            "foreman-extload": {"role": "foreman"},
+            "planner-extload": {"role": "planner"},
+            "scout-extload": {"role": "scout", "parent": "planner-extload"}})}
+        reg = at.RegistrySet(by_ws={"w6": family, "w7": family})
+        rows = [angel("w6"), angel("w7")]
+        for ws in ("w6", "w7"):
+            rows += [agent("foreman-extload", f"{ws}:p2"),
+                     agent("planner-extload", f"{ws}:p3"),
+                     agent("scout-extload", f"{ws}:p4")]
+        roots = at.build_tree(reg, rows)
+        self.assertEqual([r.id for r in roots], ["angel:w6", "angel:w7"])
+        self.assertEqual(sorted(branch_ids(roots)),
+                         ["slug:live:2:w6:extload", "slug:live:2:w7:extload"])
+        for ws in ("w6", "w7"):
+            root = next(r for r in roots if r.id == f"angel:{ws}")
+            branch = next(b for b in root.children if b.id == f"slug:live:2:{ws}:extload")
+            self.assertEqual([leaf.label for leaf in branch.children],
+                             ["foreman-extload", "planner-extload"])
+            planner = next(leaf for leaf in branch.children if leaf.label == "planner-extload")
+            self.assertEqual([leaf.label for leaf in planner.children], ["scout-extload"])
+        ids = [r.id for r in at.visible_rows(roots, {"slug:live:2:w6:extload"})]
+        self.assertNotIn("leaf:w6:p3", ids)
+        self.assertNotIn("leaf:w6:p4", ids)
+        self.assertIn("leaf:w7:p3", ids)
+        self.assertIn("leaf:w7:p4", ids)
+
+    def test_visible_rows_fold_hides_nested_subtree_and_counts_once(self):
+        reg = {"vis": record("working", {
+            "foreman-vis": {"role": "foreman"},
+            "planner-vis": {"role": "planner"},
+            "scout-vis": {"role": "scout", "parent": "planner-vis"},
+            "worker-vis": {"role": "worker"}})}
+        rows = [angel("w6"), agent("foreman-vis", "w6:p2"),
+                agent("planner-vis", "w6:p3"), agent("scout-vis", "w6:p4")]
+        roots = at.build_tree(reg, rows)
+        self.assertEqual([r.id for r in at.visible_rows(roots, frozenset())],
+                         ["angel:w6", "slug:vis", "leaf:w6:p2", "leaf:w6:p3",
+                          "leaf:w6:p4", "leaf:dead:worker-vis"])
+        counts = at.footer_counts(roots)
+        self.assertEqual((counts["live"], counts["dead"]), (3, 1))
+        self.assertEqual(sum(counts[k] for k in
+                             ("blocked", "working", "done", "idle", "unknown")), 3)
+        self.assertEqual([r.id for r in at.visible_rows(roots, {"slug:vis"})],
+                         ["angel:w6", "slug:vis"])
+        self.assertEqual([r.id for r in at.visible_rows(roots, {"angel:w6"})],
+                         ["angel:w6"])
+
+
 if __name__ == "__main__":
     unittest.main()
