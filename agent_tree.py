@@ -95,6 +95,31 @@ def build_live_index(registry):
     return index
 
 
+def build_parent_index(registry):
+    """agent name -> recorded parent name for one live-stage record.
+
+    Reads only "parent" strings from dict agent entries (no pane fields);
+    missing, null, non-string or empty parents are ignored.
+    """
+    index = {}
+    if not isinstance(registry, dict):
+        return index
+    for slug in sorted(registry):
+        record = registry[slug]
+        if not isinstance(record, dict) or record.get("stage") not in LIVE_STAGES:
+            continue
+        agents = record.get("agents")
+        if not isinstance(agents, dict):
+            continue
+        for key, entry in agents.items():
+            if not isinstance(entry, dict):
+                continue
+            parent = entry.get("parent")
+            if isinstance(parent, str) and parent:
+                index[str(key)] = parent
+    return index
+
+
 def resolve_slug(name, live_names):
     """Exact registry membership first, then role-prefix parse fallback.
 
@@ -218,6 +243,8 @@ def build_tree(registry, agents):
     live_index = {scope: build_live_index(reg) for scope, reg in sources.items()}
     live_names = {scope: {slug: set(names) for slug, names in index.items()}
                   for scope, index in live_index.items()}
+    parent_index = {(scope, str(slug)): build_parent_index({slug: record})
+                    for scope, reg in sources.items() for slug, record in reg.items()}
 
     def scope_of(row):
         return _ws_key(_row_ws(row)) if scoped else None
@@ -258,6 +285,7 @@ def build_tree(registry, agents):
         return f"slug:live:{len(ws_part)}:{ws_part}:{slug}"
 
     unassigned = []
+    named_leaves = {}  # (scope, slug) -> raw agent name -> live leaf
     synthetic_candidates = []  # (leaf, ws, canonical slug) for unregistered role names
     synthetic_ws = {}  # synthetic branch_id -> its own workspace
     synthetic_branches = []
@@ -288,6 +316,7 @@ def build_tree(registry, agents):
                             depth=2, branch_id=family_branch_id(scope, slug),
                             jumpable=bool(pane_id))
                 families[(scope, slug)]["leaves"].append(leaf)
+                named_leaves.setdefault((scope, slug), {}).setdefault(name, leaf)
             else:
                 leaf = Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
                             pane_id=pane_id, status=status, role=_prefix_role(name),
@@ -341,6 +370,49 @@ def build_tree(registry, agents):
                                       depth=2, branch_id=family_branch_id(scope, slug),
                                       jumpable=False))
 
+    def nest_leaves(branch_node, named, parent_of):
+        """Link live non-head leaves under their recorded live parent leaf."""
+        hosts = {name: leaf for name, leaf in named.items()
+                 if _safe_pane_id(leaf.pane_id)}
+        head = next((leaf for leaf in hosts.values()
+                     if leaf.role == "foreman" and leaf.label == branch_node.label), None)
+        for name in sorted(hosts):
+            child = hosts[name]
+            if child is head:
+                continue
+            parent_name = parent_of.get(name)
+            if not parent_name or parent_name == name:
+                continue
+            host = hosts.get(parent_name)
+            if host is None or host is head:
+                continue
+            chain = set()
+            cursor = parent_name
+            cyclic = False
+            while cursor:
+                if cursor == name:
+                    cyclic = True
+                    break
+                if cursor in chain:
+                    break
+                chain.add(cursor)
+                cursor = parent_of.get(cursor)
+            if cyclic:
+                continue
+            for i, leaf in enumerate(branch_node.children):
+                if leaf is child:
+                    del branch_node.children[i]
+                    break
+            host.children.append(child)
+
+        def order(children, depth):
+            children.sort(key=_leaf_sort_key)
+            for leaf in children:
+                leaf.depth = depth
+                order(leaf.children, depth + 1)
+
+        order(branch_node.children, 2)
+
     branches = []  # (node, ws source): ("ws", workspace) or ("resolve", slug)
     for (scope, slug), fam in families.items():
         leaves = sorted(fam["leaves"], key=_leaf_sort_key)
@@ -351,6 +423,8 @@ def build_tree(registry, agents):
                     branch_id=branch_id, jumpable=False,
                     live_children=live_children,
                     total_children=total_children, children=leaves)
+        nest_leaves(node, named_leaves.get((scope, slug), {}),
+                    parent_index.get((scope, slug)) or {})
         branches.append((node, ("ws", scope) if scoped else ("resolve", slug)))
     for node in synthetic_branches:
         branches.append((node, ("ws", synthetic_ws[node.id])))
@@ -402,11 +476,20 @@ def build_tree(registry, agents):
         lst.sort(key=branch_key)
     fallback_children.sort(key=branch_key)
 
+    def flat_leaves(nodes):
+        out = []
+        stack = list(nodes)
+        while stack:
+            node = stack.pop()
+            out.append(node)
+            stack.extend(node.children)
+        return out
+
     roots = []
     for ws in sorted(angel_rows):
         row = angel_rows[ws]
         ws_branches = children_by_ws[ws]
-        desc = [leaf for b in ws_branches for leaf in b.children]
+        desc = [leaf for b in ws_branches for leaf in flat_leaves(b.children)]
         if any(leaf.pane_id is not None for leaf in desc):
             status = _branch_status(desc)
         else:
@@ -419,7 +502,7 @@ def build_tree(registry, agents):
                           live_children=sum(1 for leaf in desc if leaf.pane_id is not None),
                           total_children=len(desc), children=ws_branches))
     if not angel_rows or orphan_exists or unassigned_branch is not None:
-        desc = [leaf for b in fallback_children for leaf in b.children]
+        desc = [leaf for b in fallback_children for leaf in flat_leaves(b.children)]
         roots.append(Node(id="angel", kind="root", label="Angel", pane_id=None,
                           status=_branch_status(desc), role="other", depth=0,
                           branch_id="angel", jumpable=False,
@@ -433,6 +516,12 @@ def visible_rows(roots, folded):
         return []
     folded = set(folded or [])
     rows = []
+
+    def walk(nodes):
+        for node in nodes:
+            rows.append(node)
+            walk(node.children)
+
     for root in roots:
         if root is None:
             continue
@@ -442,7 +531,7 @@ def visible_rows(roots, folded):
         for branch in root.children:
             rows.append(branch)
             if branch.id not in folded:
-                rows.extend(branch.children)
+                walk(branch.children)
     return rows
 
 
@@ -601,7 +690,11 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     carries its branch line (`├─ foreman-x`); a family whose foreman is
     dead or unsafe has no branch row: its live leaves emit at depth 1
     under the Angel root, with is_last computed across all depth-1
-    siblings of that root. Dead registry agents
+    siblings of that root. A live leaf recorded with a live parent nests
+    under it at arbitrary depth (pre-order, parent before descendants);
+    the foreman stays depth 1 and a child of it stays depth 2. Missing,
+    dead, unsafe, out-of-scope or cyclic parents keep the flat layout.
+    Dead registry agents
     appear nowhere (never as assignments). Unassigned leaves whose
     workspace has a real Angel attach under that Angel as depth-1 leaves
     (no branch header); otherwise they stay under the fallback root.
@@ -674,30 +767,41 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         out.append(node)
         return node
 
+    def emit_leaf(leaf, depth, ancestors, is_last):
+        node = emit(leaf.pane_id, depth, leaf.label,
+                    ancestors=ancestors, is_last=is_last)
+        if node is None:
+            return 0
+        kids = [kid for kid in leaf.children
+                if _safe_pane_id(kid.pane_id) and kid.pane_id not in seen]
+        last_kid = kids[-1] if kids else None
+        emitted = 0
+        for kid in kids:
+            emitted += emit_leaf(kid, depth + 1, list(ancestors) + [not is_last],
+                                 kid is last_kid)
+        node["has_children"] = emitted > 0
+        return 1 + emitted
+
     def emit_entry(entry, depth1_last):
         branch, live, foreman = entry
         head = None
-        children_start = None
         if (foreman is not None and _safe_pane_id(foreman.pane_id)
                 and foreman.pane_id not in seen):
             head = emit(foreman.pane_id, 1, branch.label,
                         is_last=foreman.pane_id == depth1_last)
-            children_start = len(out)
         rest = [leaf for leaf in live
-                if leaf is not foreman and _safe_pane_id(leaf.pane_id)]
+                if leaf is not foreman and _safe_pane_id(leaf.pane_id)
+                and leaf.pane_id not in seen]
         last_rest = rest[-1] if rest else None
-        for leaf in rest:
-            if leaf.pane_id in seen:
-                continue
-            if head is not None:
-                emit(leaf.pane_id, 2, leaf.label,
-                     ancestors=[not head["is_last"]],
-                     is_last=leaf is last_rest)
-            else:
-                emit(leaf.pane_id, 1, leaf.label,
-                     is_last=leaf.pane_id == depth1_last)
-        if head is not None and children_start is not None:
-            head["has_children"] = len(out) > children_start
+        if head is not None:
+            emitted = 0
+            for leaf in rest:
+                emitted += emit_leaf(leaf, 2, [not head["is_last"]],
+                                     leaf is last_rest)
+            head["has_children"] = emitted > 0
+        else:
+            for leaf in rest:
+                emit_leaf(leaf, 1, (), leaf.pane_id == depth1_last)
 
     deferred_emittable = [leaf for leaf in deferred if _safe_pane_id(leaf.pane_id)]
     real_group_lasts = []
