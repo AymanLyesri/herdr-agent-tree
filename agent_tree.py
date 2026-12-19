@@ -33,7 +33,7 @@ STATUS_ICON = {"blocked": "✗", "working": "●", "done": "✓", "idle": "○",
 RANK_STATUS = {rank: status for status, rank in STATUS_RANK.items()}
 
 REGISTRY_PATH = str(Path.home() / ".local" / "state" / "angel" / "tasks.json")
-STATE_TREES_DIR = "/tmp/opencode/ordopi-state/trees"
+STATE_TREES_DIR = str(Path.home() / ".local" / "state" / "ordo" / "trees")
 HEARTBEAT_SECONDS = 8.0
 HEARTBEAT_TTL_MS = 20000
 MIN_TAB_WIDTH = 84

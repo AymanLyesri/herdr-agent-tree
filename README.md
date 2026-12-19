@@ -38,7 +38,7 @@ docked layout was probed; it is history, not current behaviour).
 State for the legacy UI lives in `$HERDR_PLUGIN_STATE_DIR/state.json`;
 state registries are read-only: `--sync` reads the live snapshot plus the
 per-workspace state roots (each root's `tasks.json`: `$ORDO_PI_TMP` when
-set, else `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`, and
+set, else `~/.local/state/ordo/trees/<workspace>/tasks.json`, and
 the live `~/.local/state/angel/tasks.json` only when no state root
 exists), plus that state file's registered `tree_panes` only (the sync
 process's own/
@@ -63,7 +63,7 @@ status glyph rides in `$tree` and so renders in its title style.
 
 1. Builds the tree from the registry of each workspace's state root
    (`tasks.json`, read-only: `$ORDO_PI_TMP` when set, else
-   `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`; workspace
+   `~/.local/state/ordo/trees/<workspace>/tasks.json`; workspace
    from `HERDR_WORKSPACE_ID`, then the pane-id prefix, then `unscoped`; a
    live row's workspace selects that workspace's registry, so the same
    slug in two roots stays separate; there is no registry write, and the
@@ -182,7 +182,7 @@ subscribing would be a needless storm of redundant syncs.
   orphans/strays (families joined to no Angel workspace, plus `Unassigned`
   rows); other unnamed panes are ordinary leaves under the fallback.
 - Spine: each workspace's state-root registry (read-only: `$ORDO_PI_TMP`
-  when set, else `/tmp/opencode/ordopi-state/trees/<workspace>/tasks.json`;
+  when set, else `~/.local/state/ordo/trees/<workspace>/tasks.json`;
   the live `~/.local/state/angel/tasks.json`, derived from the home
   directory so the declared macOS platform reads the same path, only when
   no state root exists) records in stages `planning`/`working`/`review`,

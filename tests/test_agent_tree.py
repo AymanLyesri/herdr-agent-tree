@@ -2694,6 +2694,10 @@ class SidebarTokenTests(unittest.TestCase):
 class RegistrySourceTests(unittest.TestCase):
     """Per-workspace state roots: discovery, scoping, ids, fallback and read-only sync."""
 
+    def test_default_state_trees_dir_is_home_relative(self):
+        self.assertEqual(at.STATE_TREES_DIR,
+                         str(Path.home() / ".local" / "state" / "ordo" / "trees"))
+
     def _trees(self, root, files):
         """Write trees/<name>/tasks.json; a None value leaves tasks.json missing."""
         root = Path(root)
