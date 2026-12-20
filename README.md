@@ -97,7 +97,8 @@ status glyph rides in `$tree` and so renders in its title style.
    every depth. The `$tree` token starts at C=1 and the
    `$worktree` token at C=3, compensating for herdr's fixed indents.
    The glyph is the emitted pane's own live `agent_status` (blocked `✗`, working `●`,
-   done `✓`, idle `○`, unknown `?`), on every node including leaves.
+   done `✓`, idle `○`, unknown `◌`), on every node including leaves; a blocked
+   row whose pane carries `pending_question=1` renders `?` instead.
    Last-row choices consider emitted rows only. Herdr trims leading
    whitespace, so any token text that would start with a space is
    prefixed with an invisible U+2060 word-joiner anchor (the anchor
@@ -214,17 +215,19 @@ subscribing would be a needless storm of redundant syncs.
   to the first sorted live record, and a cycle skips the offending edge
   so every live leaf emits once; branch ids and folds are unchanged,
   and the registry stays read-only.
-- Registry agents with no live pane are dead `?` leaves under their family,
+- Registry agents with no live pane are dead `◌` leaves under their family,
   flat under it (a recorded `"parent"` never nests a dead leaf), counted
   only in the footer `dead`. Live orphans/strangers/unnamed panes go to
   one jumpable `Unassigned` branch — every live pane and every registry
   agent appears exactly once in its workspace root.
-- Status icons: blocked `✗`, working `●`, done `✓`, idle `○`, unknown/dead `?`.
+- Status icons: blocked `✗`, working `●`, done `✓`, idle `○`, unknown/dead `◌`.
+  A blocked live agent whose pane reports token `pending_question=1` renders `?`
+  (branches/roots aggregate this when blocked with a pending-question leaf).
   Order: blocked > working > done > idle > unknown; branches by aggregate rank
   then label. Branches show `[live/total]` child counts (the branch's own
   foreman excluded).
 - Footer (width ≥ 64): `blocked B · working W · done D · idle I · unknown U · dead X · unassigned N`;
-  narrow: `✗B ●W ✓D ○I ?U dead:X`. A ` (stale)` suffix appears when snapshot polls fail.
+  narrow: `✗B ●W ✓D ○I ◌U dead:X`. A ` (stale)` suffix appears when snapshot polls fail.
 - Refresh: poll `herdr api snapshot` every 1s while the tree pane is focused,
   else 3s; failures keep the last good tree (with the `(stale)` footer marker).
   Heartbeat every 8s (TTL 20s).
