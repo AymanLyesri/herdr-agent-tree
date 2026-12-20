@@ -207,7 +207,7 @@ class ModelTests(unittest.TestCase):
                          ["planner-parity2", "reviewer-parity2", "scout-parity2"])
         for leaf in dead:
             self.assertEqual(leaf.status, "unknown")
-            self.assertEqual(at.STATUS_ICON[leaf.status], "?")
+            self.assertEqual(at.STATUS_ICON[leaf.status], "◌")
             self.assertEqual(leaf.branch_id, "slug:parity2")
             self.assertFalse(leaf.jumpable)
         counts = at.footer_counts(roots)
@@ -367,11 +367,11 @@ class OrderingFoldTests(unittest.TestCase):
         wide = at.format_footer(counts, 64)
         self.assertEqual(wide, "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 1 · unassigned 2")
         narrow = at.format_footer(counts, 32)
-        self.assertEqual(narrow, "✗1 ●1 ✓1 ○1 ?0 dead:1 unass:2")
+        self.assertEqual(narrow, "✗1 ●1 ✓1 ○1 ◌0 dead:1 unass:2")
         no_unass = dict(counts, unassigned=0)
         self.assertEqual(at.format_footer(no_unass, 80),
                          "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 1")
-        self.assertEqual(at.format_footer(no_unass, 10), "✗1 ●1 ✓1 ○1 ?0 dead:1")
+        self.assertEqual(at.format_footer(no_unass, 10), "✗1 ●1 ✓1 ○1 ◌0 dead:1")
 
 
 class RenderManifestTests(unittest.TestCase):
@@ -391,13 +391,13 @@ class RenderManifestTests(unittest.TestCase):
             "   ● foreman-agenttree [1/2]",
             "     ● scout-agenttree-2",
             "     ✓ foreman-agenttree",
-            "     ? scout-agenttree",
-            "   ? foreman-parity2 [0/4]",
-            "     ? foreman-parity2",
-            "     ? planner-parity2",
-            "     ? worker-parity2",
-            "     ? reviewer-parity2",
-            "     ? scout-parity2",
+            "     ◌ scout-agenttree",
+            "   ◌ foreman-parity2 [0/4]",
+            "     ◌ foreman-parity2",
+            "     ◌ planner-parity2",
+            "     ◌ worker-parity2",
+            "     ◌ reviewer-parity2",
+            "     ◌ scout-parity2",
             "FOOTER",
         ])
         lines, _ = at.render_lines(rows, 32, 10, 0, 0, footer)
@@ -410,13 +410,13 @@ class RenderManifestTests(unittest.TestCase):
             "   ● fore…",
             "     ● sc…",
             "     ✓ fo…",
-            "     ? sc…",
-            "   ? fore…",
-            "     ? fo…",
-            "     ? pl…",
-            "     ? wo…",
-            "     ? re…",
-            "     ? sc…",
+            "     ◌ sc…",
+            "   ◌ fore…",
+            "     ◌ fo…",
+            "     ◌ pl…",
+            "     ◌ wo…",
+            "     ◌ re…",
+            "     ◌ sc…",
             "FOOTER",
         ])
         lines, _ = at.render_lines(rows, 2, 20, 0, 0, footer)
@@ -1358,7 +1358,7 @@ class MultiAngelTests(unittest.TestCase):
         self.assertEqual(at.format_footer(counts, 64),
                          "blocked 1 · working 1 · done 1 · idle 1 · unknown 0 · dead 2 · unassigned 1")
         self.assertEqual(at.format_footer(counts, 32),
-                         "✗1 ●1 ✓1 ○1 ?0 dead:2 unass:1")
+                         "✗1 ●1 ✓1 ○1 ◌0 dead:2 unass:1")
 
     def test_43_dead_only_root_uses_angel_status(self):
         reg = {"fam8": record("working", {"foreman-fam8": {"role": "foreman"},
@@ -1920,7 +1920,7 @@ class SidebarSyncTests(unittest.TestCase):
             self.assertEqual(at._sync(), 0)
         self.assertEqual([c.args[0] for c in run.call_args_list], [
             ["pane", "report-metadata", "w6:pMarker", "--source", "agenttree",
-             "--token", "tree=\u2060    ? \u2514\u2500 w6:pMarker", "--token", "tree_rank=0",
+             "--token", "tree=\u2060    ◌ \u2514\u2500 w6:pMarker", "--token", "tree_rank=0",
              "--clear-token", "worktree", "--clear-token", "branch",
              "--clear-token", "tree_count", "--clear-token", "tree_gap"],
         ])
@@ -3152,6 +3152,145 @@ class ParentNestTests(unittest.TestCase):
                          ["angel:w6", "slug:vis"])
         self.assertEqual([r.id for r in at.visible_rows(roots, {"angel:w6"})],
                          ["angel:w6"])
+
+
+class QuestionMarkTest(unittest.TestCase):
+    def test_blocked_with_pending_token_renders_question(self):
+        reg = {"fam": record("working", {"foreman-fam": {"role": "foreman"}})}
+        rows = [angel("w1"), agent("foreman-fam", "w1:p2", "blocked")]
+        rows[1]["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree(reg, rows)
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertEqual(lines, [">? Angel w1", "   ? foreman-fam [0/0]",
+                                 "     ? foreman-fam", "F"])
+        leaf = by_label(roots, "foreman-fam")[0]
+        self.assertTrue(leaf.question)
+        self.assertEqual(leaf.status, "blocked")
+        got = {row[0]: row[1] for row in at.sidebar_assignments(reg, rows)}
+        self.assertEqual(got["w1:p2"], "\u2060    ? \u2514\u2500 foreman-fam")
+
+    def test_blocked_without_token_renders_x(self):
+        reg = {"fam": record("working", {"foreman-fam": {"role": "foreman"}})}
+        rows = [angel("w1"), agent("foreman-fam", "w1:p2", "blocked")]
+        roots = at.build_tree(reg, rows)
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertEqual(lines, [">✗ Angel w1", "   ✗ foreman-fam [0/0]",
+                                 "     ✗ foreman-fam", "F"])
+        self.assertFalse(by_label(roots, "foreman-fam")[0].question)
+        got = {row[0]: row[1] for row in at.sidebar_assignments(reg, rows)}
+        self.assertEqual(got["w1:p2"], "\u2060    ✗ \u2514\u2500 foreman-fam")
+
+    def test_stale_token_on_working_and_idle_ignored(self):
+        reg = {"fam": record("working", {
+            "foreman-fam": {"role": "foreman"},
+            "worker-fam": {"role": "worker"}})}
+        rows = [angel("w1"), agent("foreman-fam", "w1:p2", "working"),
+                agent("worker-fam", "w1:p3", "idle")]
+        for row in rows[1:]:
+            row["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree(reg, rows)
+        for label in ("foreman-fam", "worker-fam"):
+            self.assertFalse(by_label(roots, label)[0].question)
+            self.assertIn(at.STATUS_ICON[by_label(roots, label)[0].status],
+                          ("●", "○"))
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertTrue(all("?" not in line for line in lines))
+        got = at.sidebar_assignments(reg, rows)
+        self.assertTrue(all("?" not in row[1] for row in got))
+
+    def test_branch_and_root_aggregate_pending_question(self):
+        reg = {
+            "a": record("working", {"foreman-a": {"role": "foreman"}}),
+            "b": record("working", {"foreman-b": {"role": "foreman"}}),
+        }
+        rows = [angel("w1"), agent("foreman-a", "w1:p2", "working"),
+                agent("foreman-b", "w1:p3", "blocked")]
+        rows[2]["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree(reg, rows)
+        root = roots[0]
+        branch_a = next(b for b in root.children if b.id == "slug:a")
+        branch_b = next(b for b in root.children if b.id == "slug:b")
+        self.assertEqual((root.status, root.question), ("blocked", True))
+        self.assertEqual((branch_a.status, branch_a.question), ("working", False))
+        self.assertEqual((branch_b.status, branch_b.question), ("blocked", True))
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertEqual(lines[0], ">? Angel w1")
+        branch_b_line = next(line for line in lines if "foreman-b [" in line)
+        self.assertIn("   ? foreman-b", branch_b_line)
+
+    def test_footer_counts_keep_blocked_and_narrow_uses_unknown_icon(self):
+        reg = {"fam": record("working", {"foreman-fam": {"role": "foreman"}})}
+        rows = [angel("w1"), agent("foreman-fam", "w1:p2", "blocked"),
+                agent("stranger-u", "w1:p3", "unknown")]
+        rows[1]["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree(reg, rows)
+        counts = at.footer_counts(roots)
+        self.assertEqual(counts, {"blocked": 1, "working": 0, "done": 0, "idle": 0,
+                                  "unknown": 1, "live": 2, "dead": 0,
+                                  "unassigned": 1})
+        self.assertEqual(at.format_footer(counts, 64),
+                         "blocked 1 · working 0 · done 0 · idle 0 · unknown 1 · dead 0 · unassigned 1")
+        self.assertEqual(at.format_footer(counts, 32),
+                         "✗1 ●0 ✓0 ○0 ◌1 dead:0 unass:1")
+
+    def test_dead_leaf_renders_unknown_icon(self):
+        self.assertEqual(at.STATUS_ICON["unknown"], "◌")
+        reg = {"fam": record("working", {
+            "foreman-fam": {"role": "foreman"},
+            "worker-fam": {"role": "worker"}})}
+        rows = [angel("w1"), agent("foreman-fam", "w1:p2", "working")]
+        roots = at.build_tree(reg, rows)
+        dead = by_label(roots, "worker-fam")[0]
+        self.assertIsNone(dead.pane_id)
+        self.assertEqual(dead.status, "unknown")
+        self.assertFalse(dead.question)
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        dead_line = next(line for line in lines if "worker-fam" in line)
+        self.assertIn("◌", dead_line)
+        self.assertNotIn("?", dead_line)
+
+    def test_synthetic_and_unassigned_branches_aggregate_question(self):
+        # synthetic branch: two unregistered leaves with the same canonical slug
+        rows = [angel("w1"), agent("worker-nest", "w1:p2", "blocked"),
+                agent("scout-nest", "w1:p3", "working")]
+        rows[1]["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree({}, rows)
+        root = roots[0]
+        synthetic = root.children[0]
+        self.assertEqual((synthetic.status, synthetic.question), ("blocked", True))
+        self.assertEqual((root.status, root.question), ("blocked", True))
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertEqual(lines[0], ">? Angel w1")
+        self.assertIn("   ? nest [2/2]", lines)
+        self.assertIn("     ? worker-nest", lines)
+        # unassigned branch under the fallback root
+        rows = [angel("w1"), agent("stranger-x", "w1:p2", "blocked")]
+        rows[1]["tokens"] = {"pending_question": "1"}
+        roots = at.build_tree({}, rows)
+        fallback = next(r for r in roots if r.id == "angel")
+        unassigned = next(b for b in fallback.children if b.id == "unassigned")
+        self.assertEqual((unassigned.status, unassigned.question), ("blocked", True))
+        self.assertEqual((fallback.status, fallback.question), ("blocked", True))
+        lines, _ = at.render_lines(at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+        self.assertIn(" ? Angel", lines)
+        self.assertIn("   ? Unassigned [1/1]", lines)
+        self.assertIn("     ? stranger-x", lines)
+
+    def test_blocked_with_malformed_tokens_is_not_question(self):
+        for bad_tokens in ("1", []):
+            with self.subTest(tokens=bad_tokens):
+                reg = {"fam": record("working", {"foreman-fam": {"role": "foreman"}})}
+                rows = [angel("w1"), agent("foreman-fam", "w1:p2", "blocked")]
+                rows[1]["tokens"] = bad_tokens
+                roots = at.build_tree(reg, rows)
+                leaf = by_label(roots, "foreman-fam")[0]
+                self.assertFalse(leaf.question)
+                self.assertFalse(roots[0].question)
+                lines, _ = at.render_lines(
+                    at.visible_rows(roots, frozenset()), 80, 20, 0, 0, "F")
+                self.assertEqual(lines, [">✗ Angel w1", "   ✗ foreman-fam [0/0]",
+                                         "     ✗ foreman-fam", "F"])
+                self.assertTrue(all("?" not in line for line in lines))
 
 
 if __name__ == "__main__":

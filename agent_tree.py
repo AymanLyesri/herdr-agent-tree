@@ -28,8 +28,10 @@ from pathlib import Path
 LIVE_STAGES = {"planning", "working", "review"}
 ROLES = {"foreman", "planner", "worker", "reviewer", "scout"}
 ROLE_RANK = {"foreman": 0, "planner": 1, "worker": 2, "reviewer": 3, "scout": 4}
+PENDING_QUESTION_TOKEN = "pending_question"
+UNKNOWN_ICON = "◌"
 STATUS_RANK = {"blocked": 0, "working": 1, "done": 2, "idle": 3, "unknown": 4}
-STATUS_ICON = {"blocked": "✗", "working": "●", "done": "✓", "idle": "○", "unknown": "?"}
+STATUS_ICON = {"blocked": "✗", "working": "●", "done": "✓", "idle": "○", "unknown": UNKNOWN_ICON}
 RANK_STATUS = {rank: status for status, rank in STATUS_RANK.items()}
 
 REGISTRY_PATH = str(Path.home() / ".local" / "state" / "angel" / "tasks.json")
@@ -59,6 +61,7 @@ class Node:
     live_children: int = 0
     total_children: int = 0
     children: list = field(default_factory=list)
+    question: bool = False
 
 
 def _agents_of(record):
@@ -181,6 +184,17 @@ def _branch_status(leaves):
     return RANK_STATUS[min(live_ranks)] if live_ranks else "unknown"
 
 
+def _has_pending_question(row, status):
+    tokens = row.get("tokens") if isinstance(row, dict) else None
+    return (status == "blocked" and isinstance(tokens, dict)
+            and tokens.get(PENDING_QUESTION_TOKEN) == "1")
+
+
+def _branch_question(status, leaves):
+    return status == "blocked" and any(
+        leaf.pane_id is not None and leaf.question for leaf in leaves)
+
+
 def _child_counts(leaves, label):
     """(live, total) children of a branch, excluding its own foreman leaf."""
     own = next((leaf for leaf in leaves if leaf.role == "foreman" and leaf.label == label), None)
@@ -301,6 +315,7 @@ def build_tree(registry, agents):
         status = row.get("agent_status") or row.get("status") or "unknown"
         if status not in STATUS_ICON:
             status = "unknown"
+        question = pane_id is not None and _has_pending_question(row, status)
         name = row.get("name") if isinstance(row.get("name"), str) and row.get("name") else None
         if name:
             name = _strip_controls(name) or None
@@ -314,13 +329,14 @@ def build_tree(registry, agents):
                             pane_id=pane_id, status=status,
                             role=index[slug].get(name) or _prefix_role(name),
                             depth=2, branch_id=family_branch_id(scope, slug),
-                            jumpable=bool(pane_id))
+                            jumpable=bool(pane_id), question=question)
                 families[(scope, slug)]["leaves"].append(leaf)
                 named_leaves.setdefault((scope, slug), {}).setdefault(name, leaf)
             else:
                 leaf = Node(id=f"leaf:{pane_id or name}", kind="leaf", label=name,
                             pane_id=pane_id, status=status, role=_prefix_role(name),
-                            depth=2, branch_id="unassigned", jumpable=bool(pane_id))
+                            depth=2, branch_id="unassigned", jumpable=bool(pane_id),
+                            question=question)
                 unassigned.append(leaf)
                 canonical = _synthetic_slug(name)
                 if canonical and pane_id is not None:
@@ -330,7 +346,8 @@ def build_tree(registry, agents):
             label = _strip_controls(f"{pane_id} {title}".strip() if pane_id else str(title).strip())
             unassigned.append(Node(id=f"leaf:{pane_id or label}", kind="leaf", label=label,
                                    pane_id=pane_id, status=status, role="other",
-                                   depth=2, branch_id="unassigned", jumpable=bool(pane_id)))
+                                   depth=2, branch_id="unassigned", jumpable=bool(pane_id),
+                                   question=question))
 
     synth_groups = {}
     for leaf, ws, canonical in synthetic_candidates:
@@ -349,12 +366,14 @@ def build_tree(registry, agents):
         synthetic_ws[branch_id] = ws
         label = foremen[0] if foremen else canonical
         live_children, total_children = _child_counts(group_leaves, label)
+        synth_status = _branch_status(group_leaves)
         synthetic_branches.append(Node(id=branch_id, kind="branch",
                                        label=label,
-                                       pane_id=None, status=_branch_status(group_leaves),
+                                       pane_id=None, status=synth_status,
                                        role="other", depth=1, branch_id=branch_id, jumpable=False,
                                        live_children=live_children,
-                                       total_children=total_children, children=group_leaves))
+                                       total_children=total_children, children=group_leaves,
+                                       question=_branch_question(synth_status, group_leaves)))
     if grouped:
         unassigned = [leaf for leaf in unassigned if id(leaf) not in grouped]
 
@@ -418,11 +437,13 @@ def build_tree(registry, agents):
         leaves = sorted(fam["leaves"], key=_leaf_sort_key)
         branch_id = family_branch_id(scope, slug)
         live_children, total_children = _child_counts(leaves, fam["label"])
+        branch_status = _branch_status(leaves)
         node = Node(id=branch_id, kind="branch", label=fam["label"], pane_id=None,
-                    status=_branch_status(leaves), role="other", depth=1,
+                    status=branch_status, role="other", depth=1,
                     branch_id=branch_id, jumpable=False,
                     live_children=live_children,
-                    total_children=total_children, children=leaves)
+                    total_children=total_children, children=leaves,
+                    question=_branch_question(branch_status, leaves))
         nest_leaves(node, named_leaves.get((scope, slug), {}),
                     parent_index.get((scope, slug)) or {})
         branches.append((node, ("ws", scope) if scoped else ("resolve", slug)))
@@ -431,11 +452,13 @@ def build_tree(registry, agents):
     unassigned_branch = None
     if unassigned:
         leaves = sorted(unassigned, key=_leaf_sort_key)
+        unassigned_status = _branch_status(leaves)
         unassigned_branch = Node(id="unassigned", kind="branch", label="Unassigned", pane_id=None,
-                                 status=_branch_status(leaves), role="other", depth=1,
+                                 status=unassigned_status, role="other", depth=1,
                                  branch_id="unassigned", jumpable=False,
                                  live_children=sum(1 for leaf in leaves if leaf.pane_id is not None),
-                                 total_children=len(leaves), children=leaves)
+                                 total_children=len(leaves), children=leaves,
+                                 question=_branch_question(unassigned_status, leaves))
     branch_key = lambda b: (STATUS_RANK.get(b.status, 4), b.label.lower(), b.id)
 
     def resolve_ws(slug):
@@ -500,14 +523,17 @@ def build_tree(registry, agents):
                           pane_id=row.get("pane_id"), status=status, role="other", depth=0,
                           branch_id=f"angel:{ws}", jumpable=bool(row.get("pane_id")),
                           live_children=sum(1 for leaf in desc if leaf.pane_id is not None),
-                          total_children=len(desc), children=ws_branches))
+                          total_children=len(desc), children=ws_branches,
+                          question=_branch_question(status, desc)))
     if not angel_rows or orphan_exists or unassigned_branch is not None:
         desc = [leaf for b in fallback_children for leaf in flat_leaves(b.children)]
+        fallback_status = _branch_status(desc)
         roots.append(Node(id="angel", kind="root", label="Angel", pane_id=None,
-                          status=_branch_status(desc), role="other", depth=0,
+                          status=fallback_status, role="other", depth=0,
                           branch_id="angel", jumpable=False,
                           live_children=sum(1 for leaf in desc if leaf.pane_id is not None),
-                          total_children=len(desc), children=fallback_children))
+                          total_children=len(desc), children=fallback_children,
+                          question=_branch_question(fallback_status, desc)))
     return roots
 
 
@@ -602,7 +628,7 @@ def format_footer(counts, width):
             text += f" · unassigned {c['unassigned']}"
         return text
     text = (f"✗{c.get('blocked', 0)} ●{c.get('working', 0)} ✓{c.get('done', 0)} "
-            f"○{c.get('idle', 0)} ?{c.get('unknown', 0)} dead:{c.get('dead', 0)}")
+            f"○{c.get('idle', 0)} ◌{c.get('unknown', 0)} dead:{c.get('dead', 0)}")
     if c.get("unassigned", 0) > 0:
         text += f" unass:{c['unassigned']}"
     return text
@@ -711,6 +737,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
     pane_ws = {}
     pane_cwds = {}
     pane_status = {}
+    pane_question = {}
     for row in agents or []:
         pane = row.get("pane_id") if isinstance(row, dict) else None
         if not isinstance(pane, str):
@@ -724,6 +751,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         if pane not in pane_status:
             status = row.get("agent_status") or row.get("status") or "unknown"
             pane_status[pane] = status if status in STATUS_ICON else "unknown"
+            pane_question[pane] = _has_pending_question(row, pane_status[pane])
     real_by_ws = {r.id[len("angel:"):]: r for r in roots if r.id.startswith("angel:")}
     attached = {}
     deferred = []
@@ -763,7 +791,8 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         node = {"pane": pane_id, "depth": depth, "label": label,
                 "ancestors": list(ancestors), "is_last": is_last,
                 "has_children": False,
-                "status": pane_status.get(pane_id, "unknown")}
+                "status": pane_status.get(pane_id, "unknown"),
+                "question": pane_question.get(pane_id, False)}
         out.append(node)
         return node
 
@@ -849,7 +878,7 @@ def sidebar_assignments(registry, agents, _membership_filtered=False):
         for k in range(1, depth):
             if node["ancestors"][k - 1]:
                 prefix[4 * k + 2] = "\u2502"
-        glyph = STATUS_ICON.get(node["status"], "?")
+        glyph = "?" if node.get("question") else STATUS_ICON.get(node["status"], UNKNOWN_ICON)
         if depth == 0:
             text = f"{glyph} {node['label']}"
         else:
@@ -935,7 +964,8 @@ def render_lines(rows, width, height, selected, offset, footer):
         row = rows[idx]
         marker = ">" if idx == selected else " "
         counts = f" [{row.live_children}/{row.total_children}]" if row.kind == "branch" else ""
-        text = f"{marker}{' ' * (row.depth * 2)}{STATUS_ICON.get(row.status, '?')} {row.label}{counts}"
+        glyph = "?" if row.question else STATUS_ICON.get(row.status, UNKNOWN_ICON)
+        text = f"{marker}{' ' * (row.depth * 2)}{glyph} {row.label}{counts}"
         lines.append(_truncate(text, width))
     lines.append(_truncate(footer or "", width))
     return lines, offset
